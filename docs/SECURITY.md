@@ -138,7 +138,7 @@ Residual risk:
   control (threat 2).
 - Gap: there is no confirmation step between the model's decision and the write, and no audit of
   *who* created the ticket in the ticket data (the request log records the request and the tool
-  calls, tied to the hashed user).
+  calls, tied to the user's `sub`).
 
 ### 5. Network exposure (NetworkPolicies, Ingress, pod hardening)
 
@@ -184,7 +184,7 @@ Residual risk and gaps:
 
 ### 7. Data protection
 
-- The request log stores each question and answer with customer, time and the user's hashed id, for
+- The request log stores each question and answer with customer, time and the user's subject (the JWT `sub`, stored as is; only the application logs carry a hash), for
   `requestLogServer.retention` (90 days in prod, 14 in staging; daily purge). Questions may contain
   personal data: tell users, shorten retention, or add redaction if that matters.
 - `/requests` returns the stored questions without answers or error text, filtered by the caller's
