@@ -56,6 +56,13 @@ class ActuatorSecurityTests {
   }
 
   @Test
+  void readinessIsDownWithoutTheTicketServerAndOllamaButLivenessIsUp() throws Exception {
+    // no MCP connections and no Ollama in this context
+    assertThat(status(managementPort, "/actuator/health/readiness")).isEqualTo(503);
+    assertThat(status(managementPort, "/actuator/health/liveness")).isEqualTo(200);
+  }
+
+  @Test
   void usesTheJwkSetUriDecoder() {
     assertThat(jwtDecoder).isInstanceOf(NimbusJwtDecoder.class);
   }
