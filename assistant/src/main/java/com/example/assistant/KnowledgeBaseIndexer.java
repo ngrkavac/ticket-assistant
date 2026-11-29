@@ -27,6 +27,8 @@ class KnowledgeBaseIndexer {
 
   private final String location;
 
+  private final int maxChunksWarn;
+
   private final AtomicInteger indexedChunks = new AtomicInteger();
 
   KnowledgeBaseIndexer(
@@ -34,6 +36,7 @@ class KnowledgeBaseIndexer {
     this.vectorStore = vectorStore;
     this.resolver = resolver;
     this.location = props.kb().location();
+    this.maxChunksWarn = props.kb().maxChunksWarn();
   }
 
   /** Indexes all matching files and returns the number of chunks added. */
@@ -51,6 +54,13 @@ class KnowledgeBaseIndexer {
     vectorStore.add(chunks);
     indexedChunks.set(chunks.size());
     log.info("Indexed {} KB files from {} as {} chunks", docs.size(), location, chunks.size());
+    if (maxChunksWarn > 0 && chunks.size() > maxChunksWarn) {
+      log.warn(
+          "Knowledge base has {} chunks, more than helpdesk.kb.max-chunks-warn={}: the in-memory"
+              + " vector store is meant for a small KB, consider a persistent store (pgvector)",
+          chunks.size(),
+          maxChunksWarn);
+    }
     return chunks.size();
   }
 

@@ -51,7 +51,7 @@ class HelpdeskPropertiesTests {
         new HelpdeskProperties(
             new HelpdeskProperties.Rag(5, 0.5),
             new HelpdeskProperties.Security("k", " realm_access.roles ", "tenants"),
-            new HelpdeskProperties.Kb(" "),
+            new HelpdeskProperties.Kb(" ", null),
             new HelpdeskProperties.RequestLog(false, " ", 0, 0),
             200,
             2,
