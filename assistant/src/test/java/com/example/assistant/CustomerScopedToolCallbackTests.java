@@ -114,6 +114,32 @@ class CustomerScopedToolCallbackTests {
     assertThat(denied()).isZero();
   }
 
+  private double calls(String outcome) {
+    var counter =
+        meters
+            .find(CustomerScopedToolCallback.CALLS_METRIC)
+            .tag("tool", "getTicket")
+            .tag("outcome", outcome);
+    return counter.counter() == null ? 0 : counter.counter().count();
+  }
+
+  @Test
+  void countsToolCallsByOutcome() {
+    scoped().call("{\"id\":\"T-1001\"}", context("acme", ACME_AGENT));
+    assertThat(calls(ToolCallAudit.SUCCESS)).isEqualTo(1);
+
+    assertThatThrownBy(
+            () -> scoped().call("{\"customer\":\"globex\"}", context("acme", ACME_AGENT)))
+        .isInstanceOf(ToolExecutionException.class);
+    assertThat(calls(ToolCallAudit.DENIED)).isEqualTo(1);
+
+    failure = new IllegalStateException("boom");
+    assertThatThrownBy(() -> scoped().call("{\"id\":\"T-1\"}", context("acme", ACME_AGENT)))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(calls(ToolCallAudit.ERROR)).isEqualTo(1);
+    assertThat(calls(ToolCallAudit.SUCCESS)).isEqualTo(1);
+  }
+
   @Test
   void fillsInAMissingOrBlankCustomer() throws Exception {
     scoped().call("{\"id\":\"T-1001\"}", context("acme", ACME_AGENT));

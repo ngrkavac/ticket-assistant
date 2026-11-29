@@ -1,6 +1,12 @@
 package com.example.assistant;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.util.HexFormat;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -22,6 +28,12 @@ class AssistantService {
 
   private static final Logger log = LoggerFactory.getLogger(AssistantService.class);
 
+  /** K9 {@code helpdesk_ask_seconds{outcome=ok|error}}. */
+  static final String ASK_METRIC = "helpdesk.ask";
+
+  /** The {@code reason} of {@code helpdesk_ask_rejected_total} when no permit became free. */
+  static final String REASON_BUSY = "busy";
+
   private final ChatClient chat;
 
   private final ModelTools tools;
@@ -34,9 +46,16 @@ class AssistantService {
 
   private final Duration retryAfter;
 
+  private final MeterRegistry meters;
+
   AssistantService(
-      ChatClient chat, ModelTools tools, HelpdeskProperties props, RequestLogClient requestLog) {
+      ChatClient chat,
+      ModelTools tools,
+      HelpdeskProperties props,
+      RequestLogClient requestLog,
+      MeterRegistry meters) {
     this.chat = chat;
+    this.meters = meters;
     this.tools = tools;
     this.requestLog = requestLog;
     this.permits = new Semaphore(props.maxConcurrentRequests());
@@ -57,12 +76,14 @@ class AssistantService {
     Objects.requireNonNull(principal, "principal");
     try {
       if (!permits.tryAcquire(queueWait.toNanos(), TimeUnit.NANOSECONDS)) {
-        throw new TooManyRequestsException(retryAfter);
+        throw busy();
       }
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      throw new TooManyRequestsException(retryAfter);
+      throw busy();
     }
+    MDC.put("customer", customer);
+    MDC.put("sub", hashed(principal.subject()));
     String requestId = currentRequestId();
     long start = System.nanoTime();
     String answer = null;
@@ -86,6 +107,12 @@ class AssistantService {
       errorType = e.getClass().getSimpleName();
       throw e;
     } finally {
+      Timer.builder(ASK_METRIC)
+          .description("Time to answer an /ask request that reached the model")
+          .tag("outcome", errorType == null ? "ok" : "error")
+          .publishPercentileHistogram()
+          .register(meters)
+          .record(System.nanoTime() - start, TimeUnit.NANOSECONDS);
       permits.release();
       logWrites(requestId, principal, audit);
       requestLog.record(
@@ -97,6 +124,28 @@ class AssistantService {
           (System.nanoTime() - start) / 1_000_000,
           principal.subject(),
           audit.toJson());
+      MDC.remove("customer");
+      MDC.remove("sub");
+    }
+  }
+
+  private TooManyRequestsException busy() {
+    meters.counter(AskRateLimiter.REJECTED_METRIC, "reason", REASON_BUSY).increment();
+    return new TooManyRequestsException(retryAfter);
+  }
+
+  /**
+   * The user's subject for the logs: a short hash, so log lines of one user can be correlated
+   * without the identifier itself being in the logs.
+   */
+  static String hashed(String subject) {
+    try {
+      byte[] digest =
+          MessageDigest.getInstance("SHA-256")
+              .digest(String.valueOf(subject).getBytes(StandardCharsets.UTF_8));
+      return HexFormat.of().formatHex(digest, 0, 6);
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
     }
   }
 
