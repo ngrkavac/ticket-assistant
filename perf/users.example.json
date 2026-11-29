@@ -1,0 +1,6 @@
+[
+  {"username": "load-01", "password": "<staging test password>", "customer": "acme"},
+  {"username": "load-02", "password": "<staging test password>", "customer": "acme"},
+  {"username": "load-03", "password": "<staging test password>", "customer": "globex"},
+  {"username": "load-04", "password": "<staging test password>", "customer": "globex"}
+]
