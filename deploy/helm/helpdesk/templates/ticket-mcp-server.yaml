@@ -46,7 +46,7 @@ spec:
             - name: SPRING_PROFILES_ACTIVE
               value: {{ .Values.global.springProfile | quote }}
             - name: TICKETS_DB_URL
-              value: {{ required "ticketServer.java.db.url is required" $impl.db.url | quote }}
+              value: {{ include "helpdesk.ticketsDbUrl" $ | quote }}
             {{- with .Values.secrets.ticketsDb }}
             {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_USER" "secret" .name "key" .userKey) | nindent 12 }}
             {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_PASSWORD" "secret" .name "key" .passwordKey) | nindent 12 }}

@@ -16,11 +16,15 @@ oidc:
   issuerUri: https://sso.staging.example.com/realms/helpdesk
 
 ollama:
-  # C11c replaces this with the in-chart Ollama StatefulSet.
-  url: http://ollama.ollama.svc.cluster.local:11434
   capacity:
     replicas: 1
     numParallel: 4
+  # Staging answers on CPU (slow, but the same model and settings as production). With a GPU node
+  # pool, set gpu.enabled and the nodeSelector/tolerations as in values-prod.yaml.
+  storage:
+    size: 20Gi
+  # With one replica, node drains must be allowed.
+  pdb: {enabled: false}
 
 assistant:
   maxConcurrentRequests: 2
@@ -31,29 +35,33 @@ assistant:
 ticketServer:
   implementation: java
   replicas: 1
-  java:
-    db:
-      # C11c: Postgres for staging.
-      url: jdbc:postgresql://tickets-db.helpdesk-staging.svc.cluster.local:5432/tickets
+  # The tickets database is the in-chart CloudNativePG cluster (postgres.mode below).
 
 requestLogServer:
   replicas: 1
   # Short retention: staging holds test traffic only.
   retention: P14D
-  db:
-    url: jdbc:postgresql://request-log-db.helpdesk-staging.svc.cluster.local:5432/requestlog
 
 ingress:
   tls:
     clusterIssuer: letsencrypt-staging
 
+# Postgres runs in the cluster (CloudNativePG operator installed in cnpg-system), one instance per
+# database and backups to the staging bucket (placeholder).
+postgres:
+  mode: cloudnativepg
+  cloudnativepg:
+    instances: 1
+    storage: {size: 5Gi}
+    walStorage: {enabled: true, size: 2Gi}
+    backup:
+      destinationPath: s3://helpdesk-staging-backups/postgres
+      retentionPolicy: 7d
+
 networkPolicy:
-  # Where the databases run (C11c replaces these with the in-chart or operator-managed Postgres).
-  postgres:
-    tickets:
-      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: tickets-db}}}]
-    requestLog:
-      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: request-log-db}}}]
+  # The Kubernetes API server (kubectl get endpoints kubernetes): placeholder address.
+  kubeApi:
+    to: [{ipBlock: {cidr: 10.96.0.1/32}}]
 
 externalSecrets:
   storeRef:

@@ -8,9 +8,9 @@
 # credentials from an existing Secret named under "secrets" below. The ExternalSecrets (see
 # "externalSecrets") create those Secrets from the secret store.
 #
-# Hook for a later task:
-#   C11c: Ollama StatefulSet (replaces ollama.url), KB ConfigMap (assistant.kb), Postgres
-#         (replaces the *.db.url values).
+# Stateful parts (C11c): Ollama runs in the release as a StatefulSet ("ollama"), the knowledge
+# base comes from a ConfigMap ("assistant.kb"), and Postgres is either external (a managed service,
+# preferred) or CloudNativePG clusters in the release ("postgres").
 
 global:
   # Images are pulled from <imageRegistry>/<component image name> (images.yml publishes them).
@@ -86,16 +86,35 @@ networkPolicy:
     port: 443
     to:
       - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}
-  # Ollama (ollama.url). C11c replaces this with the in-chart StatefulSet's pods.
+  # An Ollama outside the release (ollama.enabled=false, ollama.url). The in-chart Ollama needs
+  # no entry: the policy selects its pods.
   ollama:
     port: 11434
     to:
       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ollama}}
+  # Where the Ollama init container downloads the model from (registry.ollama.ai, HTTPS), while
+  # ollama.pullModel is true. Default: any public address on 443. Narrow it, or set
+  # ollama.pullModel=false and load the model another way.
+  ollamaRegistry:
+    port: 443
+    to:
+      - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}
+  # The Kubernetes API server, for the CloudNativePG instance manager (postgres.mode=cloudnativepg).
+  # The address differs per cluster: set it per environment (kubectl get endpoints kubernetes).
+  kubeApi:
+    ports: [443, 6443]
+    to: []
+  # The CloudNativePG operator's pods (postgres.mode=cloudnativepg).
+  cnpgOperator:
+    from:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: cnpg-system}}
   # OTLP collector (global.otlpEndpoint). Required when an endpoint is set.
   otlp:
     ports: [4317, 4318]
     to: []
-  # Postgres for the Java ticket server and the request-log server. Required (set per environment).
+  # Postgres for the Java ticket server and the request-log server. With postgres.mode=external
+  # (a managed service) these are required: the service's addresses, per environment. With
+  # cloudnativepg the policies select the in-chart cluster pods and only "backup" is used.
   postgres:
     tickets:
       port: 5432
@@ -103,10 +122,16 @@ networkPolicy:
     requestLog:
       port: 5432
       to: []
+    # The object store that receives base backups and WAL (cloudnativepg backups and restores).
+    backup:
+      port: 443
+      to:
+        - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}
 
 # External Secrets Operator (T5.7): creates the Secrets named under "secrets" from the secret
 # store, so no credential is in a values file. Each Secret reads one remote entry
-# <remotePrefix>/<entry> (mcp-tokens, tickets-db, request-log-db, oauth2-proxy) whose properties
+# <remotePrefix>/<entry> (mcp-tokens, tickets-db, request-log-db, oauth2-proxy, and postgres-backup
+# with cloudnativepg backups) whose properties
 # are the keys named under "secrets". Set enabled=false to provide the Secrets another way
 # (Sealed Secrets, or by hand).
 externalSecrets:
@@ -160,15 +185,31 @@ secrets:
     clientSecretKey: client-secret
     cookieSecretKey: cookie-secret
 
-# Ollama (LLM). Until C11c adds the StatefulSet, the chart points at an existing Ollama service.
+# Ollama (LLM, T3.6): a StatefulSet in the release, one PVC per replica for the models. An init
+# container pulls the pinned model onto the PVC (skipped when it is already there), so a pod only
+# becomes ready with the model present, and a restart needs no download.
 ollama:
-  url: http://ollama:11434
-  # Pinned model tag (T3.6). Must be the model the Ollama instance has pulled.
+  # false = use an Ollama that runs elsewhere (url below, and networkPolicy.ollama).
+  enabled: true
+  url: ""
+  # Pinned model tag. The chart refuses an untagged name or :latest.
   model: llama3.1:8b-instruct-q4_K_M
+  # Pull the model in an init container. Set false when the model is put on the volume another
+  # way (air-gapped cluster); the pod then fails to serve until it is there.
+  pullModel: true
   # Upper bound on tokens generated per chat call (OLLAMA_NUM_PREDICT). -1 = no cap.
   numPredict: 1024
-  # Capacity of the Ollama deployment, used by the guard below (T3.6). C11c sets
-  # OLLAMA_NUM_PARALLEL from numParallel and the StatefulSet replicas from replicas.
+  # num_ctx for every request (OLLAMA_CONTEXT_LENGTH): the system prompt, the retrieved KB
+  # passages, the tool schemas, the question and the answer must fit. The KV cache grows with
+  # contextLength x numParallel, so raise the memory limit with it.
+  contextLength: 8192
+  # Same image as docker-compose.yml (the digest is the multi-arch index). Update both together.
+  image:
+    repository: ollama/ollama
+    tag: "0.40.18"
+    digest: sha256:1cabd20e1762a7a8444bf4a7110b346d923cd77ab6c97c984434140638c913ec
+  # Capacity of the Ollama deployment: StatefulSet replicas and OLLAMA_NUM_PARALLEL (chats served
+  # at the same time per replica). The guard below compares them with the assistant's demand.
   capacity:
     replicas: 2
     numParallel: 4
@@ -176,6 +217,100 @@ ollama:
   # assistant.maxConcurrentRequests exceeds replicas x numParallel. Without this, extra assistant
   # pods only queue inside Ollama and every /ask gets slower.
   enforceCapacity: true
+  # Volume for the models (llama3.1 8B q4 is about 5 GB; keep room for the next model version).
+  storage:
+    size: 30Gi
+    storageClass: ""
+  # GPUs: requests this extended resource on every replica (needs the NVIDIA device plugin on the
+  # node pool). Without a GPU, Ollama answers on CPU, which is only good enough for staging.
+  gpu:
+    enabled: false
+    resourceName: nvidia.com/gpu
+    count: 1
+  # Schedule onto the GPU node pool, for example:
+  #   nodeSelector: {workload: gpu}
+  #   tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  # The Ollama image runs as root by default; the pod runs as this non-root user, which also owns
+  # the volume (fsGroup). Models are in /models, HOME is /tmp.
+  podSecurityContext: {runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001}
+  securityContext: {}
+  resources:
+    requests: {cpu: "2", memory: 12Gi}
+    limits: {memory: 16Gi}
+  # The init container only downloads; it needs less.
+  pullResources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {memory: 1Gi}
+  # Loading the model into memory after a start can take a while on CPU.
+  startupFailureThreshold: 60
+  preStopSleepSeconds: 5
+  # Running chats get time to finish before the pod stops.
+  terminationGracePeriodSeconds: 200
+  # At least one replica stays up during node drains (with one replica, drains are blocked).
+  pdb: {enabled: true, maxUnavailable: 1}
+  extraEnv: []
+  podAnnotations: {}
+
+# Postgres (T2.7). The preferred setup is a managed service (mode external): backups, point-in-time
+# recovery, patching and failover are the provider's. With mode cloudnativepg the release creates
+# two CloudNativePG clusters (tickets-db, request-log-db), each with scheduled base backups and
+# continuous WAL archiving to S3-compatible object storage. Needs the CloudNativePG operator. The
+# restore drill is docs/DB_RESTORE.md.
+postgres:
+  # external or cloudnativepg.
+  mode: external
+  cloudnativepg:
+    # Pin by tag and digest in production (images are published at ghcr.io/cloudnative-pg/postgresql).
+    imageName: ghcr.io/cloudnative-pg/postgresql:17.5
+    # Primary plus standbys; 2 or more survive the loss of a node.
+    instances: 2
+    # Database owner = the application user, so Flyway runs as the owner. These names must match
+    # the "username" stored in the secret store entries (tickets-db, request-log-db).
+    owners:
+      tickets: tickets
+      requestLog: requestlog
+    storage:
+      size: 20Gi
+      storageClass: ""
+    # Separate volume for the write-ahead log (a full data volume then cannot block WAL archiving).
+    walStorage:
+      enabled: true
+      size: 5Gi
+    resources:
+      requests: {cpu: 500m, memory: 1Gi}
+      limits: {memory: 1Gi}
+    nodeSelector: {}
+    tolerations: []
+    backup:
+      enabled: true
+      # S3-compatible location, e.g. s3://helpdesk-backups/prod. Each database writes under
+      # <destinationPath>/<tickets-db|request-log-db>.
+      destinationPath: ""
+      # Only for non-AWS object storage (MinIO, Ceph, GCS interoperability).
+      endpointURL: ""
+      # How long base backups and the WAL needed for them are kept (point-in-time recovery window).
+      retentionPolicy: 30d
+      # Daily at 02:00 (six fields, seconds first).
+      schedule: "0 0 2 * * *"
+      # Appended to the cluster name to name the archive. Set it (for example -r1) when restoring
+      # into a new cluster, which must not write into the archive it was restored from.
+      serverNameSuffix: ""
+      # Credentials of the bucket. ExternalSecrets creates this Secret from the entry
+      # <remotePrefix>/postgres-backup.
+      secret:
+        name: helpdesk-postgres-backup
+        accessKeyIdKey: ACCESS_KEY_ID
+        secretAccessKeyKey: ACCESS_SECRET_KEY
+    # Create the clusters from the backups instead of empty ones (restore drill).
+    recovery:
+      enabled: false
+      # Point in time to recover to, e.g. "2026-12-01 08:15:00+00". Empty = the end of the WAL.
+      targetTime: ""
+      # Suffix the source archive used (the backup.serverNameSuffix of the lost cluster; empty if none).
+      sourceServerNameSuffix: ""
 
 assistant:
   image:
@@ -191,9 +326,19 @@ assistant:
   managementPort: 9090
   # Rate limit per user (K8, A11). Empty = the assistant's default.
   rateLimitAsksPerMinute: ""
-  # C11c: knowledge base from a ConfigMap (KB_LOCATION=file:/kb/*.md). Until then the KB built
-  # into the image is used.
-  kb: {}
+  # T3.7: the knowledge base comes from a ConfigMap, mounted at mountPath (KB_LOCATION=file:<mountPath>/*.md).
+  # The pods carry a checksum of it, so editing the KB replaces them and the new KB is indexed.
+  # enabled=false uses the KB built into the image.
+  kb:
+    enabled: true
+    # File name -> markdown text. Empty = the chart's own kb/*.md (the demo KB, the same files as
+    # assistant/src/main/resources/kb). Set it per environment, for example with --set-file
+    # assistant.kb.files.vpn\.md=kb/vpn.md.
+    files: {}
+    mountPath: /kb
+    # Size guard: the assistant indexes the KB into an in-memory vector store at every start. Above
+    # this many bytes the chart refuses to render: move to a vector database (pgvector) instead.
+    maxBytes: 262144
   resources:
     requests: {cpu: "1", memory: 1536Mi}
     # The JVM takes 75% of the limit as heap (MaxRAMPercentage in the image). The rest is for the

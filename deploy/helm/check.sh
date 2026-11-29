@@ -60,6 +60,57 @@ expect_failure "Ingress timeout below oauth2-proxy's" "ingress.proxyTimeoutSecon
 expect_failure "ExternalSecrets without a store" "externalSecrets.storeRef.name is required" \
   -f "$chart/values-prod.yaml" --set externalSecrets.storeRef.name=
 
+expect_failure "untagged Ollama model" "must carry a tag" \
+  -f "$chart/values-prod.yaml" --set ollama.model=llama3.1
+expect_failure "Ollama without a registry destination" "networkPolicy.ollamaRegistry.to is required" \
+  -f "$chart/values-prod.yaml" --set 'networkPolicy.ollamaRegistry.to=null'
+expect_failure "external Ollama without a URL" "ollama.url is required" \
+  -f "$chart/values-prod.yaml" --set ollama.enabled=false
+expect_failure "knowledge base over the size guard" "over assistant.kb.maxBytes" \
+  -f "$chart/values-prod.yaml" --set assistant.kb.maxBytes=100
+expect_failure "knowledge base file that is not markdown" "must end in .md" \
+  -f "$chart/values-prod.yaml" --set 'assistant.kb.files.notes\.txt=hello'
+expect_failure "unknown Postgres mode" "postgres.mode must be" \
+  -f "$chart/values-prod.yaml" --set postgres.mode=rds
+expect_failure "CloudNativePG without the API server address" "networkPolicy.kubeApi.to is required" \
+  -f "$chart/values-prod.yaml" --set postgres.mode=cloudnativepg
+expect_failure "CloudNativePG backups without a destination" "backup.destinationPath is required" \
+  -f "$chart/values-staging.yaml" --set postgres.cloudnativepg.backup.destinationPath=
+expect_failure "restore without a new archive name" "needs backup.serverNameSuffix" \
+  -f "$chart/values-staging.yaml" --set postgres.cloudnativepg.recovery.enabled=true
+
+echo "== knowledge base"
+# The chart's demo KB must stay identical to the one built into the assistant image.
+if [ -d ../../assistant/src/main/resources/kb ]; then
+  diff -r ../../assistant/src/main/resources/kb "$chart/kb" \
+    || { echo "FAIL: $chart/kb differs from assistant/src/main/resources/kb"; exit 1; }
+  echo "ok: chart KB equals the image KB"
+fi
+# A KB change must change the checksum that rolls the assistant pods.
+before=$($HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" | grep 'checksum/kb')
+after=$($HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --set 'assistant.kb.files.faq\.md=# FAQ' | grep 'checksum/kb')
+[ -n "$before" ] && [ "$before" != "$after" ] || { echo "FAIL: KB change did not change checksum/kb"; exit 1; }
+echo "ok: a KB change changes checksum/kb"
+
+echo "== Ollama and Postgres variants"
+echo "-- in-cluster Postgres in prod, backups, restore"
+$HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --kube-version "$K8S_VERSION" \
+  --set postgres.mode=cloudnativepg --set 'networkPolicy.kubeApi.to[0].ipBlock.cidr=10.96.0.1/32' \
+  --set postgres.cloudnativepg.backup.destinationPath=s3://bucket/prod \
+  | $KUBECONFORM $KC_ARGS
+$HELM template helpdesk "$chart" -f "$chart/values-staging.yaml" --kube-version "$K8S_VERSION" \
+  --set postgres.cloudnativepg.recovery.enabled=true --set postgres.cloudnativepg.backup.serverNameSuffix=-r1 \
+  --set 'postgres.cloudnativepg.recovery.targetTime=2026-12-01 08:15:00+00' \
+  | $KUBECONFORM $KC_ARGS
+echo "-- external Ollama"
+$HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --kube-version "$K8S_VERSION" \
+  --set ollama.enabled=false --set ollama.url=http://ollama.ollama:11434 \
+  | $KUBECONFORM $KC_ARGS
+echo "-- Ollama without a model pull, knowledge base from the image"
+$HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --kube-version "$K8S_VERSION" \
+  --set ollama.pullModel=false --set assistant.kb.enabled=false \
+  | $KUBECONFORM $KC_ARGS
+
 echo "== security settings"
 # Every container must run non-root with a read-only root filesystem and no capabilities.
 rendered=$($HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --kube-version "$K8S_VERSION")

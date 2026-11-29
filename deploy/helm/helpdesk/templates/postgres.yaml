@@ -1,0 +1,133 @@
+{{- /*
+Postgres in the cluster (T2.7), only with postgres.mode=cloudnativepg; the CloudNativePG operator
+(CRD postgresql.cnpg.io/v1) must be installed. The preferred setup for production is a managed
+Postgres (postgres.mode=external, backups and point-in-time recovery by the provider).
+
+One cluster per database (tickets, request log), as in docker-compose: separate credentials and
+separate failure and restore domains. Each cluster:
+  - bootstraps its database and owner from the Secret under "secrets" (type basic-auth: the
+    ExternalSecret sets it), so the owner is the application user and Flyway runs as that user;
+  - archives WAL continuously and takes a base backup on postgres.cloudnativepg.backup.schedule to
+    S3-compatible object storage (barman), keeping them for backup.retentionPolicy;
+  - can be created from such a backup instead of empty (postgres.cloudnativepg.recovery), which is
+    the restore drill in docs/DB_RESTORE.md.
+*/ -}}
+{{- if eq .Values.postgres.mode "cloudnativepg" }}
+{{- $pg := .Values.postgres.cloudnativepg -}}
+{{- $s := .Values.secrets -}}
+{{- $dbs := list (dict "component" "request-log-db" "database" "requestlog" "owner" $pg.owners.requestLog "secret" $s.requestLogDb.name) -}}
+{{- if eq .Values.ticketServer.implementation "java" -}}
+{{- $dbs = prepend $dbs (dict "component" "tickets-db" "database" "tickets" "owner" $pg.owners.tickets "secret" $s.ticketsDb.name) -}}
+{{- end -}}
+{{- range $db := $dbs }}
+{{- $name := include "helpdesk.componentName" (dict "root" $ "component" $db.component) -}}
+{{- $bucket := "" -}}
+{{- if or $pg.backup.enabled $pg.recovery.enabled -}}
+{{- $bucket = printf "%s/%s" (trimSuffix "/" (required "postgres.cloudnativepg.backup.destinationPath is required (s3://bucket/path), or set backup.enabled=false" $pg.backup.destinationPath)) $db.component -}}
+{{- end }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" $db.component) | nindent 4 }}
+spec:
+  instances: {{ $pg.instances }}
+  imageName: {{ $pg.imageName }}
+  primaryUpdateStrategy: unsupervised
+  storage:
+    size: {{ $pg.storage.size }}
+    {{- with $pg.storage.storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+  {{- if $pg.walStorage.enabled }}
+  walStorage:
+    size: {{ $pg.walStorage.size }}
+    {{- with $pg.storage.storageClass }}
+    storageClass: {{ . | quote }}
+    {{- end }}
+  {{- end }}
+  resources:
+    {{- toYaml $pg.resources | nindent 4 }}
+  # One replica per node, so a node failure leaves a standby.
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred
+    {{- with $pg.nodeSelector }}
+    nodeSelector:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $pg.tolerations }}
+    tolerations:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+  {{- if $pg.recovery.enabled }}
+  bootstrap:
+    recovery:
+      source: origin
+      database: {{ $db.database }}
+      owner: {{ $db.owner }}
+      secret:
+        name: {{ $db.secret }}
+      {{- with $pg.recovery.targetTime }}
+      recoveryTarget:
+        targetTime: {{ . | quote }}
+      {{- end }}
+  externalClusters:
+    - name: origin
+      barmanObjectStore:
+        destinationPath: {{ $bucket | quote }}
+        {{- with $pg.backup.endpointURL }}
+        endpointURL: {{ . | quote }}
+        {{- end }}
+        # The archive name of the cluster that wrote the backup (its name plus the suffix it used).
+        serverName: {{ printf "%s%s" $name $pg.recovery.sourceServerNameSuffix }}
+        s3Credentials:
+          accessKeyId: {name: {{ $pg.backup.secret.name }}, key: {{ $pg.backup.secret.accessKeyIdKey }}}
+          secretAccessKey: {name: {{ $pg.backup.secret.name }}, key: {{ $pg.backup.secret.secretAccessKeyKey }}}
+        wal: {maxParallel: 4}
+  {{- else }}
+  bootstrap:
+    initdb:
+      database: {{ $db.database }}
+      owner: {{ $db.owner }}
+      secret:
+        name: {{ $db.secret }}
+  {{- end }}
+  {{- if $pg.backup.enabled }}
+  backup:
+    retentionPolicy: {{ $pg.backup.retentionPolicy | quote }}
+    barmanObjectStore:
+      destinationPath: {{ $bucket | quote }}
+      {{- with $pg.backup.endpointURL }}
+      endpointURL: {{ . | quote }}
+      {{- end }}
+      # After a restore the new cluster must archive under a new name (backup.serverNameSuffix),
+      # or the object store refuses it because the old archive is not empty.
+      serverName: {{ printf "%s%s" $name $pg.backup.serverNameSuffix }}
+      s3Credentials:
+        accessKeyId: {name: {{ $pg.backup.secret.name }}, key: {{ $pg.backup.secret.accessKeyIdKey }}}
+        secretAccessKey: {name: {{ $pg.backup.secret.name }}, key: {{ $pg.backup.secret.secretAccessKeyKey }}}
+      wal: {compression: gzip, maxParallel: 4}
+      data: {compression: gzip}
+  {{- end }}
+{{- if $pg.backup.enabled }}
+---
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" $db.component) | nindent 4 }}
+spec:
+  # Six fields, the first is seconds (CloudNativePG's cron format).
+  schedule: {{ $pg.backup.schedule | quote }}
+  backupOwnerReference: self
+  immediate: true
+  cluster:
+    name: {{ $name }}
+{{- end }}
+{{- end }}
+{{- end }}

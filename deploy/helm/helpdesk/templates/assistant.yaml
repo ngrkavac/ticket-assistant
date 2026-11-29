@@ -17,9 +17,15 @@ spec:
     metadata:
       labels:
         {{- include "helpdesk.labels" $ctx | nindent 8 }}
-      {{- with $v.podAnnotations }}
+      {{- if or $v.podAnnotations $v.kb.enabled }}
       annotations:
+        {{- if $v.kb.enabled }}
+        # T3.7: the KB is indexed at startup, so a changed KB must replace the pods.
+        checksum/kb: {{ include (print $.Template.BasePath "/kb-configmap.yaml") $ | sha256sum }}
+        {{- end }}
+        {{- with $v.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
       {{- end }}
     spec:
       {{- include "helpdesk.podSpecCommon" $ctx | trim | nindent 6 }}
@@ -40,7 +46,7 @@ spec:
             - name: MANAGEMENT_PORT
               value: {{ $v.managementPort | quote }}
             - name: OLLAMA_URL
-              value: {{ .Values.ollama.url | quote }}
+              value: {{ include "helpdesk.ollamaUrl" $ | quote }}
             - name: OLLAMA_MODEL
               value: {{ .Values.ollama.model | quote }}
             - name: OLLAMA_NUM_PREDICT
@@ -72,6 +78,11 @@ spec:
               value: {{ .Values.oidc.rolesClaim | quote }}
             - name: OIDC_CUSTOMERS_CLAIM
               value: {{ .Values.oidc.customersClaim | quote }}
+            {{- if $v.kb.enabled }}
+            # T3.7: the KB files come from the ConfigMap (kb-configmap.yaml) instead of the image.
+            - name: KB_LOCATION
+              value: {{ printf "file:%s/*.md" $v.kb.mountPath | quote }}
+            {{- end }}
             {{- include "helpdesk.tracingEnv" $ | nindent 12 }}
             {{- with $v.extraEnv }}
             {{- toYaml . | nindent 12 }}
@@ -84,11 +95,19 @@ spec:
           {{- end }}
           volumeMounts:
             {{- include "helpdesk.tmpVolumeMount" $ | nindent 12 }}
+            {{- if $v.kb.enabled }}
+            - {name: kb, mountPath: {{ $v.kb.mountPath }}, readOnly: true}
+            {{- end }}
             {{- with $v.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
         {{- include "helpdesk.tmpVolume" $ | nindent 8 }}
+        {{- if $v.kb.enabled }}
+        - name: kb
+          configMap:
+            name: {{ include "helpdesk.fullname" $ }}-kb
+        {{- end }}
         {{- with $v.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

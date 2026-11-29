@@ -18,13 +18,19 @@ oidc:
   issuerUri: https://sso.example.com/realms/helpdesk
 
 ollama:
-  # C11c replaces this with the in-chart Ollama StatefulSet on the GPU node pool.
-  url: http://ollama.ollama.svc.cluster.local:11434
   # 2 Ollama replicas x 4 parallel = 8 chats at once; the assistant may use at most that many:
   # hpa.maxReplicas 4 x maxConcurrentRequests 2 = 8.
   capacity:
     replicas: 2
     numParallel: 4
+  # One GPU per replica, on the GPU node pool (labels and taint are placeholders).
+  gpu:
+    enabled: true
+    count: 1
+  nodeSelector: {workload: gpu}
+  tolerations: [{key: nvidia.com/gpu, operator: Exists, effect: NoSchedule}]
+  storage:
+    size: 50Gi
 
 assistant:
   maxConcurrentRequests: 2
@@ -37,26 +43,32 @@ ticketServer:
   replicas: 2
   java:
     db:
-      # C11c: managed Postgres or CloudNativePG.
-      url: jdbc:postgresql://tickets-db.helpdesk.svc.cluster.local:5432/tickets
+      # Managed Postgres (postgres.mode=external); placeholder host.
+      url: jdbc:postgresql://tickets-db.example.internal:5432/tickets
 
 requestLogServer:
   replicas: 2
   retention: P90D
   db:
-    url: jdbc:postgresql://request-log-db.helpdesk.svc.cluster.local:5432/requestlog
+    url: jdbc:postgresql://request-log-db.example.internal:5432/requestlog
 
 ingress:
   tls:
     clusterIssuer: letsencrypt-prod
 
+# The databases are a managed service (backups, point-in-time recovery and failover are the
+# provider's; see docs/DB_RESTORE.md). To run them in the cluster instead, set
+# postgres.mode=cloudnativepg as in values-staging.yaml.
+postgres:
+  mode: external
+
 networkPolicy:
-  # Where the databases run (C11c replaces these with the in-chart or operator-managed Postgres).
+  # The managed Postgres addresses (placeholders: the database subnets).
   postgres:
     tickets:
-      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: tickets-db}}}]
+      to: [{ipBlock: {cidr: 10.20.30.0/28}}]
     requestLog:
-      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: request-log-db}}}]
+      to: [{ipBlock: {cidr: 10.20.30.16/28}}]
 
 externalSecrets:
   storeRef:

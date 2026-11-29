@@ -138,9 +138,15 @@ spec:
       ports:
         - {protocol: TCP, port: 8082}
     - to:
+        {{- if .Values.ollama.enabled }}
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ollama") | nindent 14 }}
+        {{- else }}
         {{- toYaml $np.ollama.to | nindent 8 }}
+        {{- end }}
       ports:
-        - {protocol: TCP, port: {{ $np.ollama.port }}}
+        - {protocol: TCP, port: {{ ternary 11434 $np.ollama.port .Values.ollama.enabled }}}
     - to:
         {{- toYaml $np.oidc.to | nindent 8 }}
       ports:
@@ -177,9 +183,9 @@ spec:
   {{- if $java }}
   egress:
     - to:
-        {{- toYaml $np.postgres.tickets.to | nindent 8 }}
+        {{- include "helpdesk.postgresTo" (dict "root" $ "key" "tickets" "component" "tickets-db") | nindent 8 }}
       ports:
-        - {protocol: TCP, port: {{ $np.postgres.tickets.port }}}
+        - {protocol: TCP, port: {{ include "helpdesk.postgresPort" (dict "root" $ "key" "tickets") }}}
     {{- if .Values.global.otlpEndpoint }}
     - to:
         {{- toYaml $np.otlp.to | nindent 8 }}
@@ -212,9 +218,9 @@ spec:
     {{- include "helpdesk.monitoringIngress" (dict "np" $np "ports" (list 8082)) | nindent 4 }}
   egress:
     - to:
-        {{- toYaml $np.postgres.requestLog.to | nindent 8 }}
+        {{- include "helpdesk.postgresTo" (dict "root" $ "key" "requestLog" "component" "request-log-db") | nindent 8 }}
       ports:
-        - {protocol: TCP, port: {{ $np.postgres.requestLog.port }}}
+        - {protocol: TCP, port: {{ include "helpdesk.postgresPort" (dict "root" $ "key" "requestLog") }}}
     {{- if .Values.global.otlpEndpoint }}
     - to:
         {{- toYaml $np.otlp.to | nindent 8 }}
@@ -223,4 +229,136 @@ spec:
         - {protocol: TCP, port: {{ . }}}
         {{- end }}
     {{- end }}
+{{- /* Ollama (T3.6): from the assistant only; to the model registry while pulling the model. */}}
+{{- if .Values.ollama.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" "ollama") }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "ollama") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ollama") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "assistant") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 11434}
+  {{- if .Values.ollama.pullModel }}
+  egress:
+    - to:
+        {{- toYaml $np.ollamaRegistry.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.ollamaRegistry.port }}}
+  {{- end }}
+{{- end }}
+{{- /*
+CloudNativePG databases (T2.7). Their pods are not labelled like the chart's own (the operator sets
+app.kubernetes.io/name itself), so they are selected by cnpg.io/cluster: default deny, DNS, and
+per database: ingress from its one client, from its own replicas (replication, status port), from
+the operator and from monitoring; egress to its replicas, the Kubernetes API server (the instance
+manager) and the object store (backups, WAL archive).
+*/}}
+{{- if eq .Values.postgres.mode "cloudnativepg" }}
+{{- $pg := .Values.postgres.cloudnativepg -}}
+{{- $dbs := list (dict "component" "request-log-db" "client" "request-log-mcp-server") -}}
+{{- if $java -}}
+{{- $dbs = prepend $dbs (dict "component" "tickets-db" "client" "ticket-mcp-server") -}}
+{{- end -}}
+{{- $names := list -}}
+{{- range $db := $dbs -}}
+{{- $names = append $names (include "helpdesk.componentName" (dict "root" $ "component" $db.component)) -}}
+{{- end }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.fullname" $ }}-databases-default-deny
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: cnpg.io/cluster, operator: In, values: {{ toJson $names }}}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.fullname" $ }}-databases-allow-dns
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchExpressions:
+      - {key: cnpg.io/cluster, operator: In, values: {{ toJson $names }}}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- toYaml $np.dns.to | nindent 8 }}
+      ports:
+        - {protocol: UDP, port: {{ $np.dns.port }}}
+        - {protocol: TCP, port: {{ $np.dns.port }}}
+{{- range $db := $dbs }}
+{{- $name := include "helpdesk.componentName" (dict "root" $ "component" $db.component) }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" $db.component) | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ $name }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" $db.client) | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 5432}
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ $name }}
+      ports:
+        - {protocol: TCP, port: 5432}
+        - {protocol: TCP, port: 8000}
+    - from:
+        {{- toYaml $np.cnpgOperator.from | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 5432}
+        - {protocol: TCP, port: 8000}
+    {{- include "helpdesk.monitoringIngress" (dict "np" $np "ports" (list 9187)) | nindent 4 }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ $name }}
+      ports:
+        - {protocol: TCP, port: 5432}
+        - {protocol: TCP, port: 8000}
+    - to:
+        {{- toYaml $np.kubeApi.to | nindent 8 }}
+      ports:
+        {{- range $np.kubeApi.ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- if or $pg.backup.enabled $pg.recovery.enabled }}
+    - to:
+        {{- toYaml $np.postgres.backup.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.postgres.backup.port }}}
+    {{- end }}
+{{- end }}
+{{- end }}
 {{- end }}
