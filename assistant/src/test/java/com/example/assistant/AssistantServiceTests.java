@@ -41,6 +41,8 @@ class AssistantServiceTests {
 
   private final RequestLogClient log = mock(RequestLogClient.class);
 
+  private final SimpleMeterRegistry meters = new SimpleMeterRegistry();
+
   private static final HelpdeskPrincipal WRITER =
       new HelpdeskPrincipal(
           "sub-2",
@@ -76,7 +78,7 @@ class AssistantServiceTests {
                 fakeTool("getTicket", "{\"id\":\"T-1001\"}"),
                 fakeTool("createTicket", "{\"id\":\"T-1004\",\"customer\":\"acme\"}")
               },
-          new SimpleMeterRegistry());
+          meters);
 
   /** Prompts the fake model was called with. */
   private final List<Prompt> prompts = new CopyOnWriteArrayList<>();
@@ -98,7 +100,7 @@ class AssistantServiceTests {
   }
 
   private AssistantService service(Function<String, String> answers, int maxConcurrent) {
-    return new AssistantService(chat(answers), tools, props(maxConcurrent), log);
+    return new AssistantService(chat(answers), tools, props(maxConcurrent), log, meters);
   }
 
   @Test
@@ -154,7 +156,7 @@ class AssistantServiceTests {
         };
     ChatClient chat = ChatClient.builder(model).defaultSystem(ChatConfig.SYSTEM).build();
 
-    new AssistantService(chat, tools, props(1), log).ask("open a ticket", "acme", WRITER);
+    new AssistantService(chat, tools, props(1), log, meters).ask("open a ticket", "acme", WRITER);
 
     Object audit =
         ((ToolCallingChatOptions) prompts.get(0).getOptions())
@@ -252,7 +254,8 @@ class AssistantServiceTests {
 
   @Test
   void interruptedWaitIsTreatedAsBusyAndKeepsInterruptFlag() {
-    AssistantService service = new AssistantService(mock(ChatClient.class), tools, props(1), log);
+    AssistantService service =
+        new AssistantService(mock(ChatClient.class), tools, props(1), log, meters);
     Thread.currentThread().interrupt();
     try {
       assertThatThrownBy(() -> service.ask("x", "acme", AGENT))
@@ -307,7 +310,8 @@ class AssistantServiceTests {
 
   @Test
   void rejectedRequestIsNotRecorded() {
-    AssistantService service = new AssistantService(mock(ChatClient.class), tools, props(1), log);
+    AssistantService service =
+        new AssistantService(mock(ChatClient.class), tools, props(1), log, meters);
     Thread.currentThread().interrupt();
     try {
       assertThatThrownBy(() -> service.ask("x", "acme", AGENT))
@@ -325,7 +329,8 @@ class AssistantServiceTests {
     var props =
         new HelpdeskProperties(
             null, null, null, null, 0, 1, 0, Duration.ZERO, Duration.ofSeconds(30), null, null);
-    AssistantService service = new AssistantService(chat(slow(started, finish)), tools, props, log);
+    AssistantService service =
+        new AssistantService(chat(slow(started, finish)), tools, props, log, meters);
     Thread t = new Thread(() -> service.ask("slow", "acme", AGENT)); // takes the only slot
     t.start();
     started.await();
@@ -353,5 +358,62 @@ class AssistantServiceTests {
       }
       return "done";
     };
+  }
+
+  @Test
+  void timesEachAskByOutcome() {
+    service(q -> "hello", 1).ask("hi", "acme", AGENT);
+    AssistantService failing =
+        service(
+            q -> {
+              throw new IllegalStateException("down");
+            },
+            1);
+    assertThatThrownBy(() -> failing.ask("boom", "acme", AGENT))
+        .isInstanceOf(IllegalStateException.class);
+    assertThat(meters.get(AssistantService.ASK_METRIC).tag("outcome", "ok").timer().count())
+        .isEqualTo(1);
+    assertThat(meters.get(AssistantService.ASK_METRIC).tag("outcome", "error").timer().count())
+        .isEqualTo(1);
+  }
+
+  @Test
+  void countsAsksRejectedBecauseTheAssistantIsBusy() {
+    AssistantService service =
+        new AssistantService(mock(ChatClient.class), tools, props(1), log, meters);
+    Thread.currentThread().interrupt();
+    try {
+      assertThatThrownBy(() -> service.ask("x", "acme", AGENT))
+          .isInstanceOf(TooManyRequestsException.class);
+    } finally {
+      Thread.interrupted();
+    }
+    assertThat(
+            meters
+                .get(AskRateLimiter.REJECTED_METRIC)
+                .tag("reason", AssistantService.REASON_BUSY)
+                .counter()
+                .count())
+        .isEqualTo(1);
+    // a rejected ask never reached the model: no timer
+    assertThat(meters.find(AssistantService.ASK_METRIC).timer()).isNull();
+  }
+
+  @Test
+  void logsTheCustomerAndAHashedSubjectOnlyWhileAsking() {
+    var seen = new java.util.concurrent.atomic.AtomicReference<java.util.Map<String, String>>();
+    service(
+            q -> {
+              seen.set(MDC.getCopyOfContextMap());
+              return "ok";
+            },
+            1)
+        .ask("hi", "acme", AGENT);
+    assertThat(seen.get())
+        .containsEntry("customer", "acme")
+        .containsEntry("sub", AssistantService.hashed("sub-1"));
+    assertThat(seen.get().get("sub")).doesNotContain("sub-1").hasSize(12);
+    assertThat(MDC.get("customer")).isNull();
+    assertThat(MDC.get("sub")).isNull();
   }
 }

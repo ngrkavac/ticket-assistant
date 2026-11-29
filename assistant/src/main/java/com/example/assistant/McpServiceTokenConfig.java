@@ -1,5 +1,7 @@
 package com.example.assistant;
 
+import io.micrometer.tracing.Tracer;
+import io.micrometer.tracing.propagation.Propagator;
 import io.modelcontextprotocol.client.transport.customizer.McpSyncHttpClientRequestCustomizer;
 import java.util.HashMap;
 import java.util.Map;
@@ -37,10 +39,16 @@ class McpServiceTokenConfig {
   McpSyncHttpClientRequestCustomizer mcpServiceTokens(
       TokenProperties props,
       ObjectProvider<McpSseClientProperties> sse,
-      ObjectProvider<McpStreamableHttpClientProperties> streamable) {
+      ObjectProvider<McpStreamableHttpClientProperties> streamable,
+      ObjectProvider<Tracer> tracer,
+      ObjectProvider<Propagator> propagator) {
     Map<String, String> urls = new HashMap<>();
     sse.ifAvailable(p -> p.getConnections().forEach((name, c) -> urls.put(name, c.url())));
     streamable.ifAvailable(p -> p.getConnections().forEach((name, c) -> urls.put(name, c.url())));
-    return new McpServiceTokens(urls, props.tokens());
+    McpSyncHttpClientRequestCustomizer tokens = new McpServiceTokens(urls, props.tokens());
+    // the MCP client auto-configuration takes a single customizer, so tracing wraps the tokens
+    Tracer t = tracer.getIfAvailable();
+    Propagator p = propagator.getIfAvailable();
+    return t != null && p != null ? new McpTracePropagation(tokens, t, p) : tokens;
   }
 }

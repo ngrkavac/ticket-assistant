@@ -50,6 +50,12 @@ final class TestMcpServer implements AutoCloseable {
   /** The Authorization header of every request ("none" when missing). */
   final List<String> authorizations = new CopyOnWriteArrayList<>();
 
+  /** The traceparent header of every request ("none" when missing). */
+  final List<String> traceparents = new CopyOnWriteArrayList<>();
+
+  /** The HTTP method of every request, in the order of {@link #traceparents}. */
+  final List<String> methods = new CopyOnWriteArrayList<>();
+
   /** How many sessions the clients opened (initialize requests of a stateful server). */
   final AtomicInteger initializations = new AtomicInteger();
 
@@ -216,6 +222,9 @@ final class TestMcpServer implements AutoCloseable {
         throws ServletException, IOException {
       String auth = req.getHeader("Authorization");
       authorizations.add(auth == null ? "none" : auth);
+      String traceparent = req.getHeader("traceparent");
+      traceparents.add(traceparent == null ? "none" : traceparent);
+      methods.add(req.getMethod());
       if (token != null && !("Bearer " + token).equals(auth)) {
         resp.setHeader("WWW-Authenticate", "Bearer");
         resp.sendError(401);

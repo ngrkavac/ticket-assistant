@@ -65,6 +65,9 @@ final class CustomerScopedToolCallback implements ToolCallback {
 
   static final String DENIED_METRIC = "helpdesk.tool.denied";
 
+  /** K9 {@code helpdesk_tool_calls_total{tool,outcome}}; outcome as in {@link ToolCallAudit}. */
+  static final String CALLS_METRIC = "helpdesk.tool.calls";
+
   private static final Logger log = LoggerFactory.getLogger(CustomerScopedToolCallback.class);
 
   private static final ObjectMapper JSON = new ObjectMapper();
@@ -186,12 +189,13 @@ final class CustomerScopedToolCallback implements ToolCallback {
     return principal.canAccess(c) ? c : null;
   }
 
-  private static void record(
+  private void record(
       @Nullable ToolCallAudit audit,
       String tool,
       @Nullable String customer,
       String outcome,
       @Nullable String resultId) {
+    meters.counter(CALLS_METRIC, "tool", tool, "outcome", outcome).increment();
     if (audit != null) {
       audit.add(tool, customer, outcome, resultId);
     }
