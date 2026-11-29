@@ -276,7 +276,7 @@ Legend: ⛓ = depends on another stream's task being merged. **[L]** = large tas
 - [x] **A17** (T4.1, T4.2, T4.4) For the assistant: JSON logs in `prod`, OTel tracing, and business metrics per K9.
 - [x] **A18** (T5.8) `application-prod.properties` and fail-fast validation of the required properties.
 - [x] **A19** (T4.5) PrometheusRules and a Grafana dashboard in `deploy/observability/`. ⛓ B11 for the MCP panels.
-- [ ] **A20** (T6.6) LLM eval set `eval/questions.yaml`, a runner script and `eval/README.md`. The nightly workflow is added by C13.
+- [x] **A20** (T6.6) LLM eval set `eval/questions.yaml`, a runner script and `eval/README.md`. The nightly workflow is added by C13.
 
 ### Stream B: MCP servers & data
 - [x] **B1** (T2.2) Remove the H2 default from the request-log server; add `local` and `prod` profiles.
@@ -291,7 +291,7 @@ Legend: ⛓ = depends on another stream's task being merged. **[L]** = large tas
 - [x] **B10** **[L]** (T3.1, server side) Streamable HTTP on the Java and Python servers. Rust stays on SSE (D2). Make the contract tests transport-selectable, update the `contract` CI job (Rust runs with `sse`) and `.mcp.json`, and write `ticket-mcp-server-rust/README.md` documenting its legacy status. ⛓ merges together with A15 (S2).
 - [x] **B11** (T4.1, T4.2, T4.3) For the MCP servers: JSON logs in `prod`, tracing, and `/actuator/prometheus`.
 - [x] **B12** (T5.8) `prod` profiles with fail-fast validation on both Java servers.
-- [ ] **B13** (T6.4) k6 load-test script `perf/ask.js` and a results template. It runs against staging after C11c.
+- [x] **B13** (T6.4) k6 load-test script `perf/ask.js` and a results template. It runs against staging after C11c.
 
 ### Stream C: Platform & UI
 - [x] **C1** (T0.2) Fix the jar glob in the `Dockerfile` so release versions build.
