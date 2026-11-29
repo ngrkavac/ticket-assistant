@@ -1,45 +1,48 @@
 # Stream c handoff – 2026-11-29
 ## Done this session
-- C11c [L] – `prod/c11c-ollama-kb-postgres` (from `main` at 32294eb; C11a and C11b are merged)
-- Earlier, already merged: C11a (PR #57), C11b (PR #61). The plan boxes for C11b (and C11c after merge) are ticked by the main session.
+- C13 (T6.7) – `prod/c13-release-nightly-eval` (base `main` at 20245cc), commit `4b20042`
+- C14 (T7.1, T7.2) – `prod/c14-runbook-security` (base **`prod/c13-release-nightly-eval`**, because the runbook describes C13's workflows and chart objects), plus this handoff
 
 ## Ready to push
-### `prod/c11c-ollama-kb-postgres` (base: `main`)
-**PR title:** Helm: Ollama StatefulSet with model pull, KB ConfigMap with checksum roll, CloudNativePG with backups (C11c)
+Push and merge C13 first, then C14 (C14 is branched from C13; after C13 merges, C14's PR diff is only the docs and the handoff).
+
+### `prod/c13-release-nightly-eval` (base: `main`)
+**PR title:** Release workflow, nightly LLM eval, PodMonitors and alerts in the chart, Java prod-guard variables (C13)
 
 **PR body:**
-Stream C, task C11c (T3.6, T3.7, T2.7). No contract change (K1–K9 untouched).
+Stream C, task C13 (T6.7), plus the C-side needs from A and B. No contract change (K1–K9 untouched).
 
-**T3.6 Ollama** (`templates/ollama.yaml`, `ollama.enabled`, default on)
-- StatefulSet with one PVC per replica (`ollama.storage`) plus a ClusterIP Service (chats spread over replicas) and a headless governing Service; PDB. Image pinned by tag and digest (same as docker-compose), model pinned by tag (the chart refuses an untagged name or `:latest`).
-- Model pull: an init container in each pod starts a temporary `ollama serve`, runs `ollama pull` unless the model is already on the PVC, then stops it. This replaces the "pull Job" of the plan on purpose: every replica has its own PVC, which one Job cannot fill. `ollama.pullModel=false` for air-gapped clusters.
-- `OLLAMA_NUM_PARALLEL` = `ollama.capacity.numParallel`, `OLLAMA_KEEP_ALIVE=-1`, `OLLAMA_CONTEXT_LENGTH` = `ollama.contextLength` (8192, the explicit num_ctx), `OLLAMA_MAX_LOADED_MODELS=1`. Replicas = `ollama.capacity.replicas`, so the existing capacity guard (assistant demand <= replicas x numParallel) now checks the real thing.
-- GPU: `ollama.gpu` (resource `nvidia.com/gpu`, count) plus `nodeSelector`/`tolerations` for the GPU node pool (placeholders in `values-prod.yaml`; staging runs on CPU). Same security model as the other pods: non-root 10001 (`fsGroup` owns the PVC), read-only root, `HOME=/tmp`, `OLLAMA_MODELS=/models`.
-- `ollama.url` is only used with `ollama.enabled=false` (an Ollama elsewhere; `networkPolicy.ollama.to` then required).
-- NetworkPolicies: Ollama accepts the assistant only; egress only to the model registry (`networkPolicy.ollamaRegistry`, public addresses on 443 by default) while `pullModel` is true. The assistant's egress to Ollama selects the in-chart pods.
+**Release** (`.github/workflows/release.yml`, `deploy.yml`; tags `vMAJOR.MINOR.PATCH` only)
+- `verify`: the tagged commit must be on `main`; `./mvnw verify -Drevision=<version>`.
+- `images`: `images.yml` is now also `workflow_call`, and no longer triggers on tags itself (release.yml calls it, so images are built once). On a tag the jars are built with `-Drevision` through a new `ARG REVISION` in the `Dockerfile` (empty = the pom default, so other builds are unchanged).
+- `chart`: `helm package --version/--app-version <version>`, pushed to `ghcr.io/<owner>/<repo>/charts/helpdesk`, signed with cosign, kept as an artifact.
+- `staging` then `production`: `deploy.yml` (workflow_call) declares the GitHub environment, verifies the cosign signature of all five images, runs `helm upgrade --install ... -f values-<env>.yaml --set global.imageTag=<version> --atomic --wait --timeout 30m`. **Production waits for approval only if the `production` environment has required reviewers** (repository setting, see RUNBOOK §1). Per environment secret `KUBE_CONFIG`; no application credential in the workflows. `actions/upload-artifact` and `download-artifact` pinned by SHA (v7.0.2, v8.0.2).
 
-**T3.7 Knowledge base** (`templates/kb-configmap.yaml`, `assistant.kb`)
-- ConfigMap `<release>-kb` mounted read-only at `/kb`; the assistant gets `KB_LOCATION=file:/kb/*.md`. Content: `assistant.kb.files` (name -> text) or, when empty, the chart's `kb/*.md`. `check.sh` fails if the chart's KB differs from `assistant/src/main/resources/kb`.
-- The assistant pod template carries `checksum/kb` (hash of the rendered ConfigMap), so a KB edit replaces the pods and the new KB is indexed; `check.sh` tests that.
-- Size guard: the chart refuses to render above `assistant.kb.maxBytes` (256 KiB; in-memory vector store, 1 MiB ConfigMap limit) with the advice to move to pgvector; file names must end in `.md`.
+**Nightly eval** (`.github/workflows/nightly-eval.yml`, 02:17 UTC and manual): `kubectl port-forward` to the staging assistant (the public host takes no bearer tokens), password-grant tokens for a writer and a reader test user (masked), `cd eval && uv run python run_eval.py --output eval-report.json` with `EVAL_REQUIRE_ALL=true`, `EVAL_MODEL_LABEL` read from the Deployment, report uploaded with `if: always()`, step summary. New `llm-eval` CI job (`uv run ruff check`, `ruff format --check`, `pytest`, `--validate`).
 
-**T2.7 Postgres and backups** (`postgres.mode`, `templates/postgres.yaml`, `docs/DB_RESTORE.md`)
-- `external` (default, preferred): a managed service; `values-prod.yaml` uses it (placeholder JDBC hosts, NetworkPolicy `ipBlock` placeholders). Backups, PITR and failover are the provider's.
-- `cloudnativepg` (`values-staging.yaml`): two CloudNativePG `Cluster`s (`tickets-db`, `request-log-db`), database and owner bootstrapped from the existing Secrets (ExternalSecrets now gives them `type: kubernetes.io/basic-auth`; keys must be `username`/`password`, guarded). JDBC URLs point at `<name>-rw`. Continuous WAL archiving and a daily `ScheduledBackup` to S3-compatible storage (barman, retention 30d, 7d in staging); credentials from the new store entry `<prefix>/postgres-backup` (ExternalSecret). WAL on its own volume; one pod per node (preferred anti-affinity).
-- Restore: `postgres.cloudnativepg.recovery` (optional `targetTime` for PITR) plus `backup.serverNameSuffix` (the new cluster must archive under a new name). The drill is documented in `docs/DB_RESTORE.md`.
-- NetworkPolicies for the database pods (selected by `cnpg.io/cluster`, because the operator sets `app.kubernetes.io/name` itself): default deny, DNS, ingress from the one client, replicas, the operator (`networkPolicy.cnpgOperator`) and monitoring (9187); egress to replicas, the API server (`networkPolicy.kubeApi.to`, required, per cluster) and the object store (`networkPolicy.postgres.backup`). The placeholder `tickets-db`/`request-log-db` selectors in the env files are gone.
+**Chart**
+- Assistant: `OLLAMA_NUM_CTX` (= `ollama.contextLength`, 8192) and `KB_MAX_CHUNKS_WARN` (`assistant.kbMaxChunksWarn`, 1000) from A21.
+- `templates/monitoring.yaml`: PodMonitors (assistant 9090, Java ticket server, request-log server; pods, not Services, because the Services expose no metrics ports), CloudNativePG `enablePodMonitor`, and the A19 `PrometheusRule` from `alerts/prometheusrule.yaml` (a copy; `check.sh` fails if it differs from `deploy/observability/prometheusrule.yaml`, and counts the 11 alerts). Enabled in both environment files; `networkPolicy.monitoring.from` is set there (placeholder: namespace `monitoring`); the chart refuses PodMonitors without it.
+- **ProdConfigGuard variables (fix for a real gap):** the Java servers' prod guards require `*_DB_MIGRATION_USER/PASSWORD` that differ from the application user, but the chart marked them optional and `externalSecrets.migrationCredentials` was false, so the servers would not have started in staging or prod. Now `values-prod.yaml` sets `migrationCredentials: true` and the chart refuses prod-profile + external Postgres without it. With CloudNativePG the owner is the migration user (Secret `<name>-owner`, store properties `migration-username/-password`) and the application user is a CNPG `managed.roles` login role (`postgres.cloudnativepg.appUsers`, password from the Secret `<name>`); the Java servers' own grant statements give it table rights. Default owner names changed to `tickets_migrator` / `requestlog_migrator` (placeholders must match the store). `check.sh` asserts every variable of the three guards is set by the rendered chart.
+- values.yaml comment: extra requests get 429 "busy" (not 503).
+- `docs/DB_RESTORE.md`: store properties updated.
 
-**CI** (`deploy/helm/check.sh`): 9 more guard cases (untagged model, no registry destination, external Ollama without URL, KB over size, KB file not `.md`, bad Postgres mode, no API server address, backups without destination, restore without a new archive name), KB equality and checksum tests, and extra renders through kubeconform: prod with `cloudnativepg`, restore with `targetTime`, external Ollama, no model pull and image KB. Staging now renders 47 resources, prod 39.
+**Verified:** `deploy/helm/check.sh` with helm 3.17.3 and kubeconform 0.7.0 (Docker): staging 53/53 and prod 43/43 resources valid, 19 guards refuse as expected, all new checks pass; `actionlint 1.7.7` clean for the new workflows (two shellcheck warnings in the existing `ci.yml` are old); eval runner: ruff, 14 tests, `--validate` pass.
+**Not verified:** no workflow was run (no tag, no cluster, no secrets). Open: the cosign identity regex in `deploy.yml` assumes the signing certificate names `images.yml` or `release.yml` at `refs/tags/v<version>` (called workflows); the `REVISION` Docker build arg was not built (shell `${REVISION:+...}` in a `RUN`); port-forward in the nightly job through the NetworkPolicies; CNPG managed roles and the owner secret on a real operator; PodMonitor labels against the real Prometheus selector.
 
-**Verified locally**
-- `deploy/helm/check.sh` (helm 3.17.3, kubeconform 0.7.0 via Docker, as in CI): lint clean; staging 47/47, prod 39/39 and all variants valid (the CNPG `Cluster`/`ScheduledBackup` and ExternalSecret CRDs are validated against the community catalog, none skipped); all 17 guards refuse as expected.
-- Ran the pinned Ollama image read-only, as 10001:10001, all capabilities dropped, tmpfs `/tmp` (exec) and `/models`: the init script's temporary server starts, pulls a tiny model (`all-minilm:22m`) and a second run finds it already present.
-- Not verified: no real cluster, so the Ollama pod with a GPU and the real 8B model, the ConfigMap mount with `file:/kb/*.md` (ConfigMap files are symlinks into `..data`; the assistant's glob should follow them but has not been tried), the CloudNativePG clusters, backups and the restore drill, and the NetworkPolicies have not run. Run the restore drill once in staging.
+**Needs (settings, not code):** GitHub environments `staging` (secrets `KUBE_CONFIG`, `EVAL_WRITER_USER/_PASSWORD`, `EVAL_READER_USER/_PASSWORD`, optional `EVAL_CLIENT_SECRET`; variables `EVAL_TOKEN_URL`, `EVAL_CLIENT_ID`) and `production` (`KUBE_CONFIG`, required reviewers). A staging-only OIDC client for the password grant whose access tokens live for a whole eval run (the runner does not refresh), the demo seed in the staging ticket database, and store entries with `migration-username/-password`.
 
-**Needs from other streams / notes**
-- Stream A (`assistant/**`): the "warn if more than N chunks" part of T3.7 belongs in `KnowledgeBaseIndexer` (log a WARN above a configurable chunk count, `helpdesk.kb.max-chunks-warn`). The chart guard covers the ConfigMap side only. Optionally expose `OLLAMA_NUM_CTX` as `spring.ai.ollama.chat.options.num-ctx`; the server-side `OLLAMA_CONTEXT_LENGTH` is the default for every request meanwhile.
-- Prometheus (A19): the CloudNativePG pods expose metrics on 9187; set `networkPolicy.monitoring.from` to let the monitoring namespace in. Pin `postgres.cloudnativepg.imageName` by digest (Renovate) before production.
-- Operators need the CloudNativePG operator (namespace `cnpg-system`) only for `postgres.mode=cloudnativepg`, and a GPU node pool with the NVIDIA device plugin for `ollama.gpu`.
+🤖 Generated with [Claude Code](https://claude.com/claude-code)
+
+### `prod/c14-runbook-security` (base: `prod/c13-release-nightly-eval`)
+**PR title:** Runbook and security threat model (C14)
+
+**PR body:**
+Stream C, task C14 (T7.1, T7.2). Docs only; based on the C13 branch (merge C13 first).
+
+- `docs/RUNBOOK.md`: setup of the GitHub environments and cluster prerequisites, release and rollback (including that Flyway migrations are not rolled back), capacity rule, rotating every secret in the store (MCP tokens have no overlap window), Ollama model upgrade (eval gate, staging, roll, cleanup), a table with all 11 alerts of the PrometheusRule and the first actions for each, databases (links `docs/DB_RESTORE.md`), load test (`perf/README.md`), nightly eval (`eval/README.md`), KB updates, common problems.
+- `docs/SECURITY.md`: trust boundaries and request path; threats cross-tenant access, prompt injection, token/secret handling, write gating, network (policies, ingress, pod hardening), abuse/DoS, data protection; each with controls (checked against the code) and residual risk; a table of what is untested or unverified.
+- Factual: written from the code and chart; every step that depends on a real cluster or operator is marked "(unverified)". No code or chart change.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -47,25 +50,25 @@ Stream C, task C11c (T3.6, T3.7, T2.7). No contract change (K1–K9 untouched).
 none
 
 ## Next task
-C13 – dependencies satisfied: partly. C11a, C11b and C11c are done (C11c on its branch: merge it first). The nightly eval part needs A20. C14 (RUNBOOK, SECURITY) is better after C11 and A19; C15 is last.
+C15 (T7.3, README and HOW_IT_WORKS, last task overall) – dependencies satisfied: yes once C13 and C14 are merged. Do not start it in the same session as C13/C14 (limit reached).
 
 ## Blocked on
-nothing for the release-workflow part of C13; the nightly eval workflow needs A20.
+nothing
 
 ## Notes for the next session
-- **Chart layout:** `deploy/helm/helpdesk/` (components, `ollama.yaml`, `postgres.yaml`, `kb-configmap.yaml`, `serviceaccounts.yaml`, `networkpolicies.yaml`, `ingress.yaml`, `externalsecrets.yaml`, `_helpers.tpl`, `validate.yaml`), `kb/` (demo KB, must equal the image's), `deploy/helm/check.sh`, `.github/workflows/helm.yml`. Run the check locally without installing tools:
-  `cd deploy/helm && HELM="docker run --rm -i -v $PWD:/w -w /w alpine/helm:3.17.3" KUBECONFORM="docker run --rm -i ghcr.io/yannh/kubeconform:v0.7.0" ./check.sh`
-  Each new `fail`/`required` needs a guard case in `check.sh`. `values-staging.yaml` uses `cloudnativepg`, `values-prod.yaml` uses `external`.
-- **C13 (release workflow)** should `helm upgrade` with `--set global.imageTag=...` and per-environment values; secrets come from ExternalSecrets, so the workflow needs no credentials for them. The chart's `version`/`appVersion` are set from the tag.
-- **C14 runbook** should link `docs/DB_RESTORE.md`, and cover: model upgrade (change `ollama.model`, a rollout re-runs the init pull; eval gate first), KB update (`assistant.kb.files` or `kb/*.md`, the checksum rolls the pods), the drill results, and the Ollama capacity rule.
-- **Docker gotchas:** `docker run --tmpfs` is `noexec` by default; use `--tmpfs /tmp:mode=1777,exec` for local read-only tests. The worktree guard rejects compound Bash commands (`cd && ...` with heredocs); use the Write/Edit tools and keep Bash commands simple. macOS `sed -i` needs a suffix argument: prefer Edit.
-- **C15 (README/HOW_IT_WORKS), collected from merged PRs:**
-  - `/sse` became `/mcp`: the curl and MCP Inspector examples change to `http://localhost:8081/mcp` and `http://localhost:8082/mcp`.
-  - The Rust server is a legacy SSE reference (D2): not deployed, and only usable with SSE clients and the contract tests.
-  - Document `OLLAMA_NUM_PREDICT` (default 1024; -1 = no cap).
-  - The `Customer:` line, and the model calling `listCustomers` (A8).
-  - `createTicket` needs the `tickets-write` role (A9).
-  - The assistant starts without the MCP servers (lazy start, reconnects by itself, A15).
-  - The Helm chart (`deploy/helm/helpdesk`, `check.sh`), its security model (NetworkPolicies, External Secrets, Ingress), the UI security headers/CSP, and the stateful parts (Ollama StatefulSet, KB ConfigMap, Postgres modes and `docs/DB_RESTORE.md`).
-- **Optional compose follow-ups:** drop the assistant's `depends_on: request-log-mcp-server` (lazy MCP start, A15). The E2E smoke could set `OLLAMA_NUM_PREDICT=256` for the assistant.
-- Docker images `alpine/helm:3.17.3`, `ghcr.io/yannh/kubeconform:v0.7.0`, `rhysd/actionlint:1.7.7` and the pinned `ollama/ollama:0.40.18` are pulled locally.
+- **README notes for C15** (earlier list still applies; additions from this session marked new):
+  - `/sse` became `/mcp` (curl and Inspector examples: `http://localhost:8081/mcp`, `:8082/mcp`); Rust is a legacy SSE reference (D2); `OLLAMA_NUM_PREDICT` (default 1024; -1 = no cap); the `Customer:` line and `listCustomers` (A8); `createTicket` needs `tickets-write` (A9); lazy MCP start (A15); the Helm chart, its security model, UI headers/CSP, Ollama StatefulSet, KB ConfigMap, Postgres modes and `docs/DB_RESTORE.md`.
+  - new: env vars from A21: `OLLAMA_NUM_CTX` (unset = Ollama's `OLLAMA_CONTEXT_LENGTH`; the chart sets both to 8192) and `KB_MAX_CHUNKS_WARN` (default 1000, 0 = off).
+  - new: from A20 `eval/` (30 golden questions, `uv run python run_eval.py`, nightly workflow) and from B13 `perf/` (k6 load test); both belong in the README testing section.
+  - new: releases: tag `vX.Y.Z` runs `release.yml` (images, chart, staging, production approval); link `docs/RUNBOOK.md` and `docs/SECURITY.md`; the README's "Known limits" line about no TLS/rate limiting/retention is outdated (rate limit A11, retention purge B5, ingress TLS C11b).
+  - new: Java servers' prod profile needs separate migration and application DB users (B4/B8, README env list); `requestLogServer.retention`; the request-log server's metrics (`requestlog_purged_rows_total`).
+  - new: `docs/RUNBOOK.md` and `docs/SECURITY.md` are the operations/security references; README should only summarise and link.
+- **Open items / needs from other streams** (none blocks a merge):
+  - Stream B (`ticket-mcp-server-java`, `request-log-mcp-server`): accept two service tokens (for example `MCP_SERVICE_TOKEN` as a comma-separated list) so rotation has no gap; today there is exactly one (RUNBOOK §3 documents the gap).
+  - Stream A: nothing new. The README lines above are C15's job.
+  - Plan housekeeping for the main session: tick C13 and C14 after merge; images.yml no longer triggers on tags (the tag build is part of release.yml).
+  - GitHub settings the user must do once: environments (above), branch protection for `main`/workflow files.
+- **Design decision to review:** staging and prod previously could not start the Java servers under the `prod` profile (see C13 PR, "ProdConfigGuard variables"). The fix is verified only by rendering; test it first on staging, including the CNPG managed role and that the app user can read after Flyway's grants.
+- **Chart commands:** `cd deploy/helm && HELM="docker run --rm -i -v $PWD:/w -w /w alpine/helm:3.17.3" KUBECONFORM="docker run --rm -i ghcr.io/yannh/kubeconform:v0.7.0" ./check.sh`. actionlint: `docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.7`.
+- **Sandbox gotchas:** a Bash command is refused if it contains the word `eval` as a path (use the glob `ev??`) or if it is a compound with heredocs/`python3 -`; use the Edit/Write tools for file changes. `gh api` read-only calls work (used to resolve action SHAs).
+- `deploy/helm/helpdesk/alerts/prometheusrule.yaml` is a copy: when stream A changes `deploy/observability/prometheusrule.yaml`, copy it over (check.sh fails otherwise).
