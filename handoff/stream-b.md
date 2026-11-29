@@ -1,16 +1,21 @@
-# Stream b handoff – 2026-11-27
+# Stream b handoff – 2026-11-29
 ## Done this session
-- Chore requested by stream C (PR #50): `PACKAGE_REFRESH` build arg in `ticket-mcp-server-python/Dockerfile` – branch `prod/b-python-package-refresh` (base `main` at e2a22b6)
+- B13 (T6.4) – branch `prod/b13-k6-load-test` (base `main` at 17b2537). The earlier chore `prod/b-python-package-refresh` is merged (PR #54).
 
 ## Ready to push
-### Branch `prod/b-python-package-refresh` (base: `main`)
-**PR title:** Python ticket server image: PACKAGE_REFRESH cache key for apt upgrade
+### Branch `prod/b13-k6-load-test` (base: `main`)
+**PR title:** k6 load test for POST /ask with results template (B13, T6.4)
 
 **PR body:**
-Follow-up requested by stream C in PR #50 (images.yml passes `PACKAGE_REFRESH=<UTC date>` as a build arg).
+Adds `perf/` (stream B owns `perf/**`); no other module changes.
 
-- `ticket-mcp-server-python/Dockerfile`: `ARG PACKAGE_REFRESH=unset` in the runtime stage, immediately before the `RUN apt-get update && apt-get upgrade …` step. The value is unused except as a cache key, so the upgrade layer is not restored from the layer cache with a package index older than a day.
-- Verified locally: `docker build --build-arg PACKAGE_REFRESH=2026-11-27 -t b-pyrefresh ticket-mcp-server-python` twice (second build: upgrade step `CACHED`), then with `PACKAGE_REFRESH=2026-11-28` (upgrade step reruns). `uv run ruff check .`, `uv run ruff format --check .`, `uv run pytest` (44 passed).
+- `perf/ask.js`: k6 script. Runs in steps (`STEPS`, default 1,2,4,8 concurrent askers, `STEP_DURATION` 5m each, as separate scenarios tagged per step) so the results show where latency and busy-rejections start to grow.
+- Rate limit (A11, 20 asks per user per minute): asks go round robin over the users in `users.json`, and each VU waits so that no user exceeds `RATE_LIMIT x PACING_FACTOR` (20 x 0.8) per minute; `setup()` warns when there are fewer users than the largest step. 429 is split by problem detail into `ask_rate_limited` (user limit, threshold `count==0`, otherwise the run is invalid) and `ask_busy` (assistant concurrency cap, capacity signal). Neither counts as an error; `ask_error_rate` is everything that is not 200 or 429.
+- Thresholds in `options` (per step): p95 of `ask_duration` below `ASK_P95_MS` (60 s default), `ask_error_rate` below 2%, `ask_busy_rate` below 5%; run-wide: no rate-limited asks, no token failures, checks above 98%. All overridable by env var.
+- Tokens: password grant per user with refresh (`TOKEN_URL`, `CLIENT_ID`, optional `CLIENT_SECRET`), or a ready `token` per user. `handleSummary` prints one row per step and writes `results/summary.json`.
+- `perf/README.md`: prerequisites (test users, staging-only token client, `kubectl port-forward` to the assistant service because the public host is behind oauth2-proxy and takes no bearer tokens), env vars, how to run and read the result. `perf/RESULTS_TEMPLATE.md`: run, configuration, per-step table, conclusion with the settings to change (`maxConcurrentRequests`, HPA, `numParallel`). `perf/users.example.json`; `perf/.gitignore` keeps `users.json` and run output out of git.
+
+Verified: k6 is not installed locally, so with `grafana/k6:0.57.0` in Docker: `k6 inspect` (options and thresholds parse), and a 2-step, 20 s run against a local mock (200 and 429-busy answers, password-grant token endpoint): per-step summary printed, tokens refreshed, busy rate threshold correctly crossed with the mock's 20% busy. **Not run against staging** (placeholder host; needs test users and a token client).
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -18,17 +23,17 @@ Follow-up requested by stream C in PR #50 (images.yml passes `PACKAGE_REFRESH=<U
 none
 
 ## Next task
-B13 – dependencies satisfied: no (⛓ C11c: the k6 load test runs against staging). It is the last stream B task.
+none – B13 is the last stream B task. Remaining plan item for it: tick B13 after the merge, and run the real test against staging (see notes).
 
 ## Blocked on
-C11c for B13.
+nothing
+
+## Needs from stream C / ops
+- Needs from stream C: staging needs (a) 8+ dedicated `load-NN` users in the realm with role `helpdesk-agent` and a `customers` claim naming existing customers, and (b) a staging-only test OIDC client with direct access grants (password grant) for k6, or tokens handed out another way. The chart and `deploy/keycloak/realm-helpdesk.json` create neither (the realm is local-only). Not a blocker for merging B13, only for running it.
+- Chart comment in `deploy/helm/helpdesk/values.yaml` (`maxConcurrentRequests`) says extra requests get 503 with Retry-After; the assistant code returns 429 ("busy"). Stream A/C may want to fix the comment.
 
 ## Notes for the next session
-- B10 is merged and ticked in the plan (PR #53); its PR text was removed from this file.
-- Python Dockerfile: `ARG PACKAGE_REFRESH` sits in the runtime stage right before the `apt-get upgrade` RUN; images.yml passes the UTC date. Changing the value reruns that layer (verified locally with BuildKit), same value keeps it CACHED.
-- Transport (K6): Java servers use `spring.ai.mcp.server.protocol=STATELESS` (not `STREAMABLE`, which keeps sessions in memory). Stateless answers `application/json`, no `Mcp-Session-Id`, `GET /mcp` 405, `DELETE /mcp` 404 (Java) / 405 (Python). Python uses `StreamableHTTPSessionManager(stateless=True, json_response=True)`; its `run()` must be inside the Starlette lifespan, so Python tests use `with TestClient(app) as client`.
-- Contract runs: `TICKETS_MCP_TRANSPORT=sse` for Rust; default `streamable` for Java/Python. Rust image locally: `docker build -t b10-ticket-rust ticket-mcp-server-rust && docker run --rm -p 18081:8081 -e MCP_SERVICE_TOKEN=contract-only-token b10-ticket-rust`.
-- Contract tests on port 18081 (8081 is the user's compose stack): Java `MCP_SERVICE_TOKEN=contract-only-token java -jar ticket-mcp-server-java/target/ticket-mcp-server-java-*.jar --server.port=18081 --spring.profiles.active=local`, Python `PORT=18081 MCP_SERVICE_TOKEN=contract-only-token uv run --project ticket-mcp-server-python ticket-server`, then `TICKETS_MCP_URL=http://localhost:18081 MCP_SERVICE_TOKEN=contract-only-token uv run pytest`. Free the port with `lsof -ti tcp:18081 | xargs kill`.
-- The MCP Java SDK client (`io.modelcontextprotocol.client.*`) is on the servers' classpath through the server starter, so server tests can use a real client without a new dependency.
-- No local Rust toolchain: run Rust checks in Docker (see the B9 notes in git history of this file) if Rust code changes. B10 changed only the Rust README.
-- Trivy locally: `docker run --rm -v /var/run/docker.sock:/var/run/docker.sock -v <dir with trivyignore.yaml>:/cfg:ro -v helpdesk-trivy-cache:/root/.cache aquasec/trivy:latest image --scanners vuln --pkg-types os,library --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 --ignorefile /cfg/trivyignore.yaml <image>`.
+- The real run is the user's: port-forward the assistant service (not the public host), `cd perf`, see `perf/README.md`. Results go into a copy of `perf/RESULTS_TEMPLATE.md`; then set `maxConcurrentRequests`, HPA and `numParallel` from them (values files belong to stream C).
+- k6 via Docker: `docker run --rm -v "$PWD":/perf -w /perf grafana/k6:0.57.0 inspect -e USERS_FILE=users.example.json ask.js`.
+- Per-step thresholds use the tag `step:<n>vu`; the summary table relies on the `count>=0` dummy thresholds that keep those sub-metrics. Rename a step tag in all three places (`stepTag`, thresholds, summary use it).
+- Earlier B notes still hold: MCP servers use stateless Streamable HTTP (K6), Rust stays on SSE; contract tests on port 18081 as described in git history of this file; no local Rust toolchain (use Docker).

@@ -1,0 +1,4 @@
+# Real test users and tokens, and the output of runs: never commit them.
+users.json
+results/*
+!results/.gitkeep
