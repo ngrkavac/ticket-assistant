@@ -18,6 +18,29 @@ Checks that need the whole values tree. Renders nothing; fails the install/templ
 {{- fail (printf "Ollama capacity exceeded: %d assistant pods x maxConcurrentRequests %d = %d parallel chats, but ollama.capacity allows %d replicas x numParallel %d = %d. Lower assistant.hpa.maxReplicas/replicas or maxConcurrentRequests, or raise ollama.capacity (or set ollama.enforceCapacity=false)." (int64 $pods) (int64 $a.maxConcurrentRequests) (int64 $demand) (int64 .Values.ollama.capacity.replicas) (int64 .Values.ollama.capacity.numParallel) (int64 $supply)) -}}
 {{- end -}}
 {{- end -}}
+{{- /* T5.5: a NetworkPolicy destination that is empty would silently cut that connection off. */ -}}
+{{- if .Values.networkPolicy.enabled -}}
+{{- $np := .Values.networkPolicy -}}
+{{- if not $np.postgres.requestLog.to -}}
+{{- fail "networkPolicy.postgres.requestLog.to is required: the request-log server could not reach its database (or set networkPolicy.enabled=false)" -}}
+{{- end -}}
+{{- if and (eq $impl "java") (not $np.postgres.tickets.to) -}}
+{{- fail "networkPolicy.postgres.tickets.to is required: the Java ticket server could not reach its database (or set networkPolicy.enabled=false)" -}}
+{{- end -}}
+{{- if and .Values.global.otlpEndpoint (not $np.otlp.to) -}}
+{{- fail "networkPolicy.otlp.to is required when global.otlpEndpoint is set: traces could not be exported" -}}
+{{- end -}}
+{{- if not $np.ingressController.from -}}
+{{- fail "networkPolicy.ingressController.from is required: nothing could reach oauth2-proxy" -}}
+{{- end -}}
+{{- end -}}
+{{- /* T5.6: Ingress >= oauth2-proxy upstream timeout >= nginx proxy_read_timeout (180s). */ -}}
+{{- if .Values.ingress.enabled -}}
+{{- $upstream := int (trimSuffix "s" (toString .Values.oauth2Proxy.upstreamTimeout)) -}}
+{{- if lt (int .Values.ingress.proxyTimeoutSeconds) $upstream -}}
+{{- fail (printf "ingress.proxyTimeoutSeconds (%d) must be at least oauth2Proxy.upstreamTimeout (%ds), or the Ingress cuts off answers that oauth2-proxy is still waiting for" (int .Values.ingress.proxyTimeoutSeconds) $upstream) -}}
+{{- end -}}
+{{- end -}}
 {{- if and .Values.assistant.hpa.enabled (gt (int .Values.assistant.hpa.minReplicas) (int .Values.assistant.hpa.maxReplicas)) -}}
 {{- fail "assistant.hpa.minReplicas must not be greater than assistant.hpa.maxReplicas" -}}
 {{- end -}}

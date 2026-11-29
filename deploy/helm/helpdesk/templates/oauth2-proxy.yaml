@@ -1,7 +1,7 @@
 {{- /*
 oauth2-proxy in front of the UI (K2). The same settings as docker-compose.yml, except: OIDC
 discovery (the issuer is reachable from the pod), a secure cookie, and reverse-proxy mode behind
-the Ingress (C11b). Its own template instead of the upstream chart: one pinned image, and the
+the Ingress. Its own template instead of the upstream chart: one pinned image, and the
 timeout chain and API routes stay next to the UI settings they must match.
 */ -}}
 {{- $v := .Values.oauth2Proxy -}}
@@ -36,10 +36,8 @@ spec:
           args:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- with $v.securityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "helpdesk.securityContext" $ctx | nindent 12 }}
           ports:
             - {name: http, containerPort: 4180}
           env:
@@ -125,7 +123,7 @@ metadata:
 spec:
   selector:
     {{- include "helpdesk.selectorLabels" $ctx | nindent 4 }}
-  # The Ingress (C11b) sends all browser traffic here.
+  # The Ingress sends all browser traffic here.
   ports:
     - {name: http, port: 4180, targetPort: http}
 {{- include "helpdesk.pdb" $ctx }}

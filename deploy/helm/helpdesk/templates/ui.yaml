@@ -25,10 +25,8 @@ spec:
         - name: ui
           image: {{ include "helpdesk.image" (dict "root" $ "image" $v.image) }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
-          {{- with $v.securityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "helpdesk.securityContext" $ctx | nindent 12 }}
           ports:
             - {name: http, containerPort: 8080}
           env:
@@ -53,15 +51,20 @@ spec:
           resources:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          # C11b (readOnlyRootFilesystem) also needs writable mounts for nginx's cache and
-          # rendered config (/var/cache/nginx, /etc/nginx/conf.d); add them with the security context.
+          # The root filesystem is read-only (T5.4). nginx writes its temp files to /tmp, its cache
+          # to /var/cache/nginx, and the entrypoint renders the config template into
+          # /etc/nginx/conf.d (default.conf).
           volumeMounts:
             {{- include "helpdesk.tmpVolumeMount" $ | nindent 12 }}
+            - {name: nginx-cache, mountPath: /var/cache/nginx}
+            - {name: nginx-conf, mountPath: /etc/nginx/conf.d}
             {{- with $v.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
         {{- include "helpdesk.tmpVolume" $ | nindent 8 }}
+        - {name: nginx-cache, emptyDir: {}}
+        - {name: nginx-conf, emptyDir: {}}
         {{- with $v.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

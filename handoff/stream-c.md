@@ -1,50 +1,47 @@
-# Stream c handoff – 2026-11-27
+# Stream c handoff – 2026-11-29
 ## Done this session
-- C11a [L] – `prod/c11a-helm-chart` (from `main` at e2a22b6)
+- C11b [L] – `prod/c11b-security-network-ingress` (from `main` at cb4e4b8; C11a is merged)
+- Earlier, already merged: C11a (PR #57, plan ticked in #58).
 
 ## Ready to push
-### `prod/c11a-helm-chart` (base: `main`)
-**PR title:** Helm chart skeleton for all deployable services, with lint and kubeconform in CI (C11a)
+### `prod/c11b-security-network-ingress` (base: `main`)
+**PR title:** Helm: security contexts, ServiceAccounts, NetworkPolicies, Ingress with TLS, External Secrets, nginx security headers (C11b)
 
 **PR body:**
-Stream C, task C11a (T5.1, T5.2, T5.3). No contract change: the chart uses K5–K8 as written.
+Stream C, task C11b (T5.4, T5.5, T5.6, T5.7). No contract change (K1–K9 untouched).
 
-**What changes**
-- New chart `deploy/helm/helpdesk/` with one template per service:
-  - `assistant`: Deployment, Service (8080 only), PDB and HPA.
-  - `ticket-mcp-server`: Java or Python, chosen by `ticketServer.implementation`, behind one Service name. There is no Rust template (D2), and the chart refuses `rust`.
-  - `request-log-mcp-server` and `ui`.
-  - `oauth2-proxy`: its own template rather than the upstream dependency chart. It uses the same pinned image as compose, needs no remote chart fetch in CI, and keeps the timeout chain and API routes next to the UI settings they must match. It uses OIDC discovery, a secure cookie and reverse-proxy mode.
-- **MCP (K6):** `TICKETS_MCP_URL` and `REQUEST_LOG_MCP_URL` are the Services' base URLs (`http://<release>-ticket-mcp-server:8081`, `...-request-log-mcp-server:8082`). The assistant appends `/mcp` itself (`spring.ai.mcp.client.streamable-http.connections.*.endpoint=/mcp`). A URL ending in `/mcp` would become `/mcp/mcp`. The servers are stateless, so replicas need no session affinity.
-- **Probes (K7, T5.2):** `startupProbe`, `readinessProbe` (`/actuator/health/readiness`) and `livenessProbe` (`/actuator/health/liveness`). They run on the assistant's management port 9090 and on 8081/8082 for the MCP servers; the Python server serves the same paths. The assistant's startup allows 36 × 5 s = 3 min (KB indexing and model load). The UI uses `/healthz`. oauth2-proxy uses `/ready` and `/ping`.
-- **Resources (T5.3):** the assistant requests 1 CPU / 1.5 Gi with a 2 Gi memory limit. That leaves room above the 75 % heap (`MaxRAMPercentage`, set in the image) for the ONNX and PyTorch natives. The MCP servers get 250m / 512Mi and the UI 50m / 64Mi. There are no CPU limits (they cause throttling). These are starting points to tune after B13.
-- **PDB/HPA:** every component has a PDB with `maxUnavailable: 1`. The assistant HPA scales on CPU, with an optional per-pod in-flight metric that needs a custom metrics adapter (off by default). Scale-down is stabilised for 5 min. `templates/validate.yaml` refuses to render when the assistant's maximum pods × `maxConcurrentRequests` exceeds `ollama.capacity.replicas × numParallel` (T3.6). Prod: 4 × 2 = 8 ≤ 2 × 4.
-- **`/tmp`:** every app pod gets an `emptyDir` at `/tmp`. Kubernetes does not mount it `noexec`, and onnxruntime maps a native library from there. It also keeps `/tmp` writable once C11b sets `readOnlyRootFilesystem`.
-- **Graceful shutdown:** a native `preStop` sleep of 5 s (Kubernetes ≥ 1.30, `kubeVersion` in Chart.yaml), then Spring's 30 s graceful shutdown. The UI (190 s) and oauth2-proxy (200 s) get longer grace periods so a running `/ask` can finish. Pods spread softly across nodes.
-- **Env:** `OLLAMA_URL`, `OLLAMA_MODEL` (pinned `llama3.1:8b-instruct-q4_K_M`), `OLLAMA_NUM_PREDICT` (1024), `HELPDESK_MAXCONCURRENTREQUESTS`, the OIDC settings (K1/K2), tracing (K8), and the DB pool and statement timeout. The image already sets `EMBEDDING_MODEL_URI`, `EMBEDDING_TOKENIZER_URI`, `DJL_CACHE_DIR` and `DJL_OFFLINE`, so the chart does not. `SPRING_PROFILES_ACTIVE=prod` (`global.springProfile`).
-- **No secrets in values:** the chart creates no Secret. It references existing ones through `secrets.*` (names and keys): the MCP tokens (K5), the tickets and request-log DB credentials, with the migration users optional (`optional: true`), and the oauth2-proxy client id, client secret and cookie secret.
-- **Values:** `values.yaml` holds the documented defaults. `values-staging.yaml` runs 1 replica per service, with the assistant HPA at 1–2, P14D retention and 100 % trace sampling. `values-prod.yaml` runs 2 replicas everywhere, with the assistant HPA at 2–4. Host names and DB URLs are `example.com`/in-cluster placeholders. Without an environment file the chart refuses to render (`publicHost`, `oidc.issuerUri` and the DB URLs are `required`).
-- **Hooks for later tasks:**
-  - C11b: empty `podSecurityContext`/`securityContext` per component, the Secret names, `publicHost`, and the "C11b" comments for the Ingress and NetworkPolicies.
-  - C11c: `ollama.url`/`ollama.capacity`, `assistant.kb`, and the `*.db.url` values.
-  - Every component also has `extraEnv`, `extraVolumes` and `extraVolumeMounts`.
-- **CI:** the new `.github/workflows/helm.yml` runs on changes to `deploy/helm/**` and calls `deploy/helm/check.sh`. That script runs:
-  - `helm lint --strict` and `helm template | kubeconform -strict` (Kubernetes 1.30.0 schemas) for staging and prod;
-  - four guard cases that must be refused: no env file, Ollama capacity exceeded, `rust`, and Python with 2 replicas;
-  - a kubeconform run of the Python variant.
-  helm (`alpine/helm:3.17.3`) and kubeconform (`ghcr.io/yannh/kubeconform:v0.7.0`) run from images pinned by tag and digest.
-- `renovate.json`: a regex custom manager keeps those two workflow images current (`# renovate: docker` comment). `helm-values` and `custom.regex` join the "Docker images non-major" group; `helm-values` covers the oauth2-proxy image in `values.yaml`.
+**T5.4 security context and ServiceAccounts**
+- `global.podSecurityContext` (`runAsNonRoot`, seccomp `RuntimeDefault`) and `global.securityContext` (no privilege escalation, `readOnlyRootFilesystem`, drop `ALL`) apply to every component. A component's own `podSecurityContext`/`securityContext` are merged over them (`mergeOverwrite`), so one key can be overridden. The images already use numeric non-root users (10001 Java/Python, 101 nginx, 65532 oauth2-proxy), so `runAsNonRoot` is verifiable by the kubelet.
+- One ServiceAccount per component (`templates/serviceaccounts.yaml`), with `automountServiceAccountToken: false` on both the ServiceAccount and the pod.
+- Read-only root: `/tmp` is already an `emptyDir` (C11a, not `noexec`). The UI also gets `emptyDir` mounts at `/var/cache/nginx` and `/etc/nginx/conf.d` (the entrypoint renders `default.conf` there).
+
+**T5.5 NetworkPolicies** (`templates/networkpolicies.yaml`, `networkPolicy.enabled`, default on)
+- Default deny (ingress and egress) for every pod of the release, plus DNS egress.
+- Ingress controller → oauth2-proxy:4180 → ui:8080 → assistant:8080 → ticket:8081 and request-log:8082. The assistant also reaches Ollama, OTLP (only when `global.otlpEndpoint` is set) and the OIDC issuer. oauth2-proxy reaches the OIDC issuer. The Java ticket server and the request-log server reach Postgres. The Python ticket server has no egress at all.
+- Destinations outside the release are values: `networkPolicy.{dns,ingressController,monitoring,oidc,ollama,otlp,postgres}`. Defaults: kube-dns in `kube-system`, `ingress-nginx` namespace, OIDC = any public address on 443 (private ranges excluded; narrow it or override it for an internal IdP), Ollama = namespace `ollama`. `monitoring.from` is empty (nobody may scrape) until A19 says who scrapes.
+- The chart refuses to render when a needed destination is empty (Postgres, OTLP with an endpoint, ingress controller), so a policy never silently cuts a connection. `values-staging.yaml` and `values-prod.yaml` carry placeholder Postgres pod selectors (C11c replaces them).
+
+**T5.6 Ingress and headers**
+- `templates/ingress.yaml`: `publicHost` over TLS to `<release>-oauth2-proxy:4180`. `ingress.tls.clusterIssuer` sets the cert-manager annotation (`letsencrypt-staging`/`letsencrypt-prod` placeholders in the env files). For ingress-nginx: `proxy-read/send-timeout` 200 s, ssl-redirect, body size 64k.
+- Timeout chain is now enforced by `validate.yaml`: `ingress.proxyTimeoutSeconds` (200) ≥ `oauth2Proxy.upstreamTimeout` (190s) ≥ nginx `proxy_read_timeout` (180s, unchanged).
+- UI nginx (`ui/security-headers.conf`, included at server level and in the two locations that set their own `add_header`): CSP `default-src 'self'` (plus `script-src 'self'`, Google Fonts for `style-src`/`font-src`, `img-src 'self' data:`, `connect-src 'self'`, `object-src 'none'`, `base-uri`, `form-action`, `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Permissions-Policy`, and HSTS (`max-age=15552000`, no `includeSubDomains`; browsers ignore it on plain-HTTP localhost). Headers the assistant sets itself are hidden on the API location (`proxy_hide_header`), so each header has one value.
+- The inline theme script in `index.html` moved to `ui/public/theme-init.js`, so the CSP needs no `'unsafe-inline'` or hash.
+
+**T5.7 External Secrets** (`templates/externalsecrets.yaml`, `externalSecrets.enabled`, default on)
+- One `ExternalSecret` (`external-secrets.io/v1`, configurable) per Secret named under `secrets`: MCP tokens, request-log DB, tickets DB (Java only), oauth2-proxy. Each reads the store entry `<remotePrefix>/<entry>` (`mcp-tokens`, `request-log-db`, `tickets-db`, `oauth2-proxy`) with the property names from `values.yaml`. The migration users are fetched only with `externalSecrets.migrationCredentials=true`. `storeRef.name` and `remotePrefix` are required (set per environment). Set `externalSecrets.enabled=false` to provide the Secrets another way (Sealed Secrets, by hand). Nothing secret is in any values file.
+
+**CI** (`deploy/helm/check.sh`): kubeconform now also uses the community CRD catalog for the ExternalSecrets, and the script gains four more guard cases (no Postgres destination, OTLP without destination, Ingress timeout too low, ExternalSecrets without a store), a check that every Deployment has the security settings, and a render with NetworkPolicies/Ingress/ExternalSecrets off.
 
 **Verified locally**
-- `deploy/helm/check.sh` with helm 3.17.3 and kubeconform v0.7.0 (both run through Docker, as in CI): lint is clean for both environments; kubeconform finds 16/16 resources valid for staging, prod and the Python variant; all four guard cases are refused with the expected message.
-- I read through the rendered manifests: image references (`repo:tag@digest` when a digest is set), Secret refs, probes, the HPA, and the `/tmp` mounts.
-- actionlint 1.7.7 reports no findings for `helm.yml`. The Renovate regex matches both images (checked with Python).
-- No Java, UI or compose files changed, so `./mvnw verify` and the other CI jobs are unaffected.
-- Nothing was deployed to a cluster. The first real install comes with C11b/C11c (secrets, Ingress, Ollama, Postgres).
+- `deploy/helm/check.sh` (helm 3.17.3, kubeconform 0.7.0 via Docker, as in CI): lint clean; 33/33 resources valid for staging and prod, 32/32 for the Python variant, 21/21 with the new features off; all 8 guards refuse as expected.
+- Built the UI image and ran it with `--read-only`, all capabilities dropped and writable tmpfs mounts only for `/tmp`, `/var/cache/nginx`, `/etc/nginx/conf.d`: nginx starts, all headers are present on `/`, `/assets`, `/healthz` and error responses. Loaded it in a browser: page renders, no CSP violation in the console (only the expected 502s from a fake assistant).
+- Built the assistant image and ran it with `--read-only`, caps dropped and an exec-enabled `/tmp`: "Started AssistantApplication". The Python ticket server also starts read-only. oauth2-proxy runs read-only as 65532.
+- `cd ui && npm run lint && npm test && npm run build` pass (24 tests).
+- Not verified: no real cluster, so the NetworkPolicies, ExternalSecrets and cert-manager flow have not run against a CNI/ESO. The Java MCP images were not run read-only (same base image and `/tmp` as the assistant, and no natives).
 
-**Notes**
-- `HELPDESK_MAXCONCURRENTREQUESTS` is Spring's canonical env form of `helpdesk.max-concurrent-requests` (a `@ConfigurationProperties` record).
-- The assistant has no `application-prod.properties` yet (A18). `SPRING_PROFILES_ACTIVE=prod` is harmless until then.
+**Needs from other streams / notes**
+- Prometheus scraping (A19/B): set `networkPolicy.monitoring.from` to the monitoring namespace, otherwise nothing may reach 9090/8081/8082.
+- Operators must have ESO (CRD `external-secrets.io/v1`, ESO ≥ 0.16, else set `externalSecrets.apiVersion`) and cert-manager installed.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -52,25 +49,18 @@ Stream C, task C11a (T5.1, T5.2, T5.3). No contract change: the chart uses K5–
 none
 
 ## Next task
-C11b [L] – dependencies satisfied: yes, once C11a is merged (branch from `prod/c11a-helm-chart` if it is not merged yet, and say so in the PR text).
+C11c – dependencies satisfied: yes (C11b is on its branch; merge it first, or branch from `prod/c11b-security-network-ingress` and say so in the PR text, because C11c edits the same chart files).
 
 ## Blocked on
-nothing for C11b. C11c can follow C11b. C13 needs C11a (chart) and A20 (nightly eval). C14 is better after C11 and stream A's alerting work (A19).
+nothing for C11c. C13 needs C11a/C11b (chart) and A20 (nightly eval). C14 is better after C11 and A19.
 
 ## Notes for the next session
-- **Chart layout (C11a):** `deploy/helm/helpdesk/` (templates per component, `_helpers.tpl`, `validate.yaml`), `deploy/helm/check.sh` (lint, kubeconform and guards), `.github/workflows/helm.yml`. Run the check locally without installing tools:
+- **Chart layout:** `deploy/helm/helpdesk/` (components, `serviceaccounts.yaml`, `networkpolicies.yaml`, `ingress.yaml`, `externalsecrets.yaml`, `_helpers.tpl`, `validate.yaml`), `deploy/helm/check.sh`, `.github/workflows/helm.yml`. Run the check locally without installing tools:
   `cd deploy/helm && HELM="docker run --rm -i -v $PWD:/w -w /w alpine/helm:3.17.3" KUBECONFORM="docker run --rm -i ghcr.io/yannh/kubeconform:v0.7.0" ./check.sh`
-  When you add a template, add a guard case to `check.sh` if it has a `fail`/`required`.
-- **C11b:**
-  - Line up the timeouts: Ingress ≥ oauth2-proxy `upstreamTimeout` (190s, as in compose) ≥ nginx `proxy_read_timeout` (180s in `ui/nginx.conf.template`). For ingress-nginx that means `proxy-read-timeout`/`proxy-send-timeout` ≥ 190 (use e.g. 200).
-  - `/tmp` must stay writable and exec-able. C11a mounts a plain `emptyDir` at `/tmp` on every app pod; do not switch it to a `noexec` mount. onnxruntime maps `libonnxruntime.so` from `/tmp`.
-  - With `readOnlyRootFilesystem`, nginx-unprivileged also needs writable `/var/cache/nginx` and `/etc/nginx/conf.d` (the entrypoint renders the template there). See the comment in `templates/ui.yaml`.
-  - Fill in the empty `podSecurityContext`/`securityContext` values. Add ServiceAccounts with `automountServiceAccountToken: false`, NetworkPolicies (selectors via `helpdesk.selectorLabels`; the assistant also needs egress to the OIDC issuer for JWKS, to Ollama and OTLP), the Ingress for `publicHost` → `<release>-oauth2-proxy:4180`, and ExternalSecrets that create the Secrets named under `secrets.*` (names and keys are in `values.yaml`). oauth2-proxy already runs with `OAUTH2_PROXY_REVERSE_PROXY=true`.
-  - The assistant Service exposes only 8080. Prometheus scraping of 9090 (or 8081/8082) needs a ServiceMonitor/PodMonitor or pod annotations, which is A19's side, plus a NetworkPolicy rule.
-- **C11c:**
-  - `ollama.capacity.{replicas,numParallel}` are meant to drive the StatefulSet replicas and `OLLAMA_NUM_PARALLEL`, so the capacity guard stays true. Replace `ollama.url` with the in-chart Service.
-  - `assistant.kb` is the KB ConfigMap hook (`KB_LOCATION=file:/kb/*.md`, checksum annotation).
-  - `ticketServer.java.db.url` and `requestLogServer.db.url` are the Postgres hooks.
+  Each new `fail`/`required` needs a guard case in `check.sh`.
+- **C11c must update the NetworkPolicies** when it adds Ollama and Postgres: replace `networkPolicy.ollama.to` with the StatefulSet's pod selector (helper selectorLabels), and `networkPolicy.postgres.*.to` and the placeholder selectors in both env files with the real Postgres pods; add an ingress rule for the Ollama and Postgres pods (they get default-deny too, since they carry the chart's labels) and extend the `kubeconform` run if CRDs (CloudNativePG) are used. The Ollama StatefulSet needs the same `/tmp`/read-only thinking, and a writable model volume.
+- **Docker tmpfs gotcha:** `docker run --tmpfs` is `noexec` by default; onnxruntime then fails with "failed to map segment from shared object". Use `--tmpfs /tmp:mode=1777,exec` for local read-only tests (Kubernetes `emptyDir` is exec and mode 0777).
+- The inline theme script is now `ui/public/theme-init.js`; any new inline script or style in the UI breaks under the CSP (`script-src 'self'`; styles only from self and fonts.googleapis.com). Self-hosting the Inter font would let the Google Fonts exceptions go (optional follow-up).
 - **C15 (README/HOW_IT_WORKS), collected from merged PRs:**
   - `/sse` became `/mcp`: the curl and MCP Inspector examples change to `http://localhost:8081/mcp` and `http://localhost:8082/mcp`.
   - The Rust server is a legacy SSE reference (D2): not deployed, and only usable with SSE clients and the contract tests.
@@ -78,7 +68,7 @@ nothing for C11b. C11c can follow C11b. C13 needs C11a (chart) and A20 (nightly 
   - The `Customer:` line, and the model calling `listCustomers` (A8).
   - `createTicket` needs the `tickets-write` role (A9).
   - The assistant starts without the MCP servers (lazy start, reconnects by itself, A15).
-  - Also mention the Helm chart (`deploy/helm/helpdesk`, `check.sh`).
-- **Optional compose follow-ups:** drop the assistant's `depends_on: request-log-mcp-server` (lazy MCP start, A15). The E2E smoke could set `OLLAMA_NUM_PREDICT=256` for the assistant, so a looping qwen2.5:0.5b ends after about 5 s.
-- The worktree guard rejects compound Bash commands (`mkdir && cd && heredoc`) and "github" strings in complex forms. Use the Write/Edit tools for files and keep Bash commands simple.
-- The Docker images `alpine/helm:3.17.3`, `ghcr.io/yannh/kubeconform:v0.7.0` and `rhysd/actionlint:1.7.7` are still pulled locally.
+  - The Helm chart (`deploy/helm/helpdesk`, `check.sh`), its security model (NetworkPolicies, External Secrets, Ingress) and the UI security headers/CSP.
+- **Optional compose follow-ups:** drop the assistant's `depends_on: request-log-mcp-server` (lazy MCP start, A15). The E2E smoke could set `OLLAMA_NUM_PREDICT=256` for the assistant.
+- The worktree guard rejects compound Bash commands (`&&` chains with heredocs, python heredocs). Use the Write/Edit tools for files and keep Bash commands simple.
+- Docker images `alpine/helm:3.17.3`, `ghcr.io/yannh/kubeconform:v0.7.0` and `rhysd/actionlint:1.7.7` are pulled locally. The `ui/node_modules` of this worktree is ignored by git.

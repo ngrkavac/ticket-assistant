@@ -7,13 +7,8 @@
     <meta name="description" content="Resolva helps support agents answer customer IT questions with your knowledge base and live ticket data, on a private local model." />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="theme-color" content="#4f46e5" />
-    <script>
-      // Apply a saved theme before the first paint (see ThemeToggle.tsx).
-      try {
-        var t = localStorage.getItem('resolva-theme');
-        if (t === 'light' || t === 'dark') document.documentElement.dataset.theme = t;
-      } catch (e) {}
-    </script>
+    <!-- Applies a saved theme before the first paint (see ThemeToggle.tsx). External, so the CSP needs no inline script. -->
+    <script src="/theme-init.js"></script>
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />

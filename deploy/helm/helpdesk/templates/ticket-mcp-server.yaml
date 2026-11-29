@@ -33,10 +33,8 @@ spec:
         - name: ticket-mcp-server
           image: {{ include "helpdesk.image" (dict "root" $ "image" $impl.image) }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
-          {{- with $v.securityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "helpdesk.securityContext" $ctx | nindent 12 }}
           # K6/K7: MCP (Streamable HTTP, stateless) at /mcp and actuator health on the same port.
           ports:
             - {name: http, containerPort: 8081}

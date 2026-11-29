@@ -1,0 +1,226 @@
+{{- /*
+NetworkPolicies (T5.5): everything in the release is denied (ingress and egress) except what each
+component needs. The paths follow the architecture:
+
+  Ingress controller -> oauth2-proxy -> ui -> assistant -> ticket / request-log MCP servers -> Postgres
+                                                       \-> Ollama, OTLP collector
+  oauth2-proxy and the assistant also reach the OIDC issuer (discovery, JWKS).
+
+Needs a CNI that enforces NetworkPolicy. Kubelet probes come from the node and are not filtered by
+the common CNIs. Destinations outside the release (Ollama, Postgres, OTLP, OIDC, DNS, monitoring)
+are values under networkPolicy; the chart refuses to render when one that is needed is empty.
+*/ -}}
+{{- if .Values.networkPolicy.enabled }}
+{{- $np := .Values.networkPolicy -}}
+{{- $java := eq .Values.ticketServer.implementation "java" -}}
+---
+# Default deny: no pod of the release accepts or opens connections unless a policy below allows it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.fullname" $ }}-default-deny
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "helpdesk.name" $ }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress, Egress]
+---
+# Every pod may resolve names.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.fullname" $ }}-allow-dns
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "network-policy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "helpdesk.name" $ }}
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        {{- toYaml $np.dns.to | nindent 8 }}
+      ports:
+        - {protocol: UDP, port: {{ $np.dns.port }}}
+        - {protocol: TCP, port: {{ $np.dns.port }}}
+{{- /* oauth2-proxy: from the Ingress controller; to the UI and the OIDC issuer. */}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" "oauth2-proxy") }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "oauth2-proxy") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "oauth2-proxy") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        {{- toYaml $np.ingressController.from | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: 4180}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ui") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+    - to:
+        {{- toYaml $np.oidc.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.oidc.port }}}
+{{- /* ui: from oauth2-proxy only; to the assistant. */}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" "ui") }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "ui") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ui") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "oauth2-proxy") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "assistant") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+{{- /* assistant: from the UI (and monitoring); to the MCP servers, Ollama, OTLP and the OIDC issuer. */}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" "assistant") }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "assistant") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "assistant") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ui") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8080}
+    {{- include "helpdesk.monitoringIngress" (dict "np" $np "ports" (list .Values.assistant.managementPort)) | nindent 4 }}
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ticket-mcp-server") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8081}
+    - to:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "request-log-mcp-server") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8082}
+    - to:
+        {{- toYaml $np.ollama.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.ollama.port }}}
+    - to:
+        {{- toYaml $np.oidc.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.oidc.port }}}
+    {{- if .Values.global.otlpEndpoint }}
+    - to:
+        {{- toYaml $np.otlp.to | nindent 8 }}
+      ports:
+        {{- range $np.otlp.ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+{{- /* ticket MCP server: from the assistant (and monitoring); the Java one also reaches Postgres. */}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" "ticket-mcp-server") }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "ticket-mcp-server") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "ticket-mcp-server") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "assistant") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8081}
+    {{- include "helpdesk.monitoringIngress" (dict "np" $np "ports" (list 8081)) | nindent 4 }}
+  {{- if $java }}
+  egress:
+    - to:
+        {{- toYaml $np.postgres.tickets.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.postgres.tickets.port }}}
+    {{- if .Values.global.otlpEndpoint }}
+    - to:
+        {{- toYaml $np.otlp.to | nindent 8 }}
+      ports:
+        {{- range $np.otlp.ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+  {{- end }}
+{{- /* request-log MCP server: from the assistant (and monitoring); to Postgres. */}}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" "request-log-mcp-server") }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "request-log-mcp-server") | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "request-log-mcp-server") | nindent 6 }}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "helpdesk.selectorLabels" (dict "root" $ "component" "assistant") | nindent 14 }}
+      ports:
+        - {protocol: TCP, port: 8082}
+    {{- include "helpdesk.monitoringIngress" (dict "np" $np "ports" (list 8082)) | nindent 4 }}
+  egress:
+    - to:
+        {{- toYaml $np.postgres.requestLog.to | nindent 8 }}
+      ports:
+        - {protocol: TCP, port: {{ $np.postgres.requestLog.port }}}
+    {{- if .Values.global.otlpEndpoint }}
+    - to:
+        {{- toYaml $np.otlp.to | nindent 8 }}
+      ports:
+        {{- range $np.otlp.ports }}
+        - {protocol: TCP, port: {{ . }}}
+        {{- end }}
+    {{- end }}
+{{- end }}

@@ -2,7 +2,8 @@
 #   helm upgrade --install helpdesk deploy/helm/helpdesk -n helpdesk-staging \
 #     -f deploy/helm/helpdesk/values-staging.yaml --set global.imageTag=sha-<short>
 # Host names and URLs below are placeholders: replace them with the real staging ones.
-# Secrets are not set here; the Secrets named in values.yaml ("secrets") must exist (C11b).
+# Secrets are not set here: ExternalSecrets create the Secrets named in values.yaml ("secrets")
+# from the secret store (externalSecrets below).
 
 global:
   # The release workflow (C13) deploys every main build to staging with its sha-<short> tag.
@@ -41,6 +42,23 @@ requestLogServer:
   retention: P14D
   db:
     url: jdbc:postgresql://request-log-db.helpdesk-staging.svc.cluster.local:5432/requestlog
+
+ingress:
+  tls:
+    clusterIssuer: letsencrypt-staging
+
+networkPolicy:
+  # Where the databases run (C11c replaces these with the in-chart or operator-managed Postgres).
+  postgres:
+    tickets:
+      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: tickets-db}}}]
+    requestLog:
+      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: request-log-db}}}]
+
+externalSecrets:
+  storeRef:
+    name: helpdesk-secret-store
+  remotePrefix: helpdesk/staging
 
 ui:
   replicas: 1

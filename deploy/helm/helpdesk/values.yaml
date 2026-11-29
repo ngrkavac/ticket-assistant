@@ -5,12 +5,10 @@
 # chart refuses to render without an environment file.
 #
 # Secrets: this file holds none, and the chart creates no Secret. Each component reads its
-# credentials from an existing Secret named under "secrets" below. C11b (External Secrets)
-# creates those Secrets from the secret store.
+# credentials from an existing Secret named under "secrets" below. The ExternalSecrets (see
+# "externalSecrets") create those Secrets from the secret store.
 #
-# Hooks for later tasks, so they are easy to find:
-#   C11b: securityContext/podSecurityContext/serviceAccount per component, NetworkPolicies,
-#         Ingress with TLS for publicHost, ExternalSecrets that produce the Secrets below.
+# Hook for a later task:
 #   C11c: Ollama StatefulSet (replaces ollama.url), KB ConfigMap (assistant.kb), Postgres
 #         (replaces the *.db.url values).
 
@@ -29,10 +27,99 @@ global:
   tracingSamplingProbability: "0.1"
   # Spread each component's replicas over nodes (soft, so a small cluster still schedules them).
   spreadAcrossNodes: true
+  # T5.4: applied to every component; a component's own podSecurityContext/securityContext are
+  # merged over these (so a component can override single keys). The images run as numeric
+  # non-root users (10001 for the Java and Python services, 101 for nginx, 65532 for oauth2-proxy).
+  # The root filesystem is read-only: /tmp is an emptyDir in every pod (and nginx also gets
+  # /var/cache/nginx and /etc/nginx/conf.d).
+  podSecurityContext:
+    runAsNonRoot: true
+    seccompProfile: {type: RuntimeDefault}
+  securityContext:
+    allowPrivilegeEscalation: false
+    readOnlyRootFilesystem: true
+    capabilities: {drop: [ALL]}
 
 # Browser-facing host name, e.g. helpdesk.example.com. oauth2-proxy builds its redirect URL from
-# it. C11b adds the Ingress (TLS) for this host.
+# it, and the Ingress (below) serves it.
 publicHost: ""
+
+# Ingress (T5.6): TLS for publicHost, all traffic to oauth2-proxy. Needs an ingress controller
+# (className) and, for the certificate, cert-manager with a ClusterIssuer.
+ingress:
+  enabled: true
+  className: nginx
+  tls:
+    # cert-manager ClusterIssuer that issues the certificate (annotation cert-manager.io/cluster-issuer).
+    # Empty = no annotation: provide the TLS Secret yourself.
+    clusterIssuer: ""
+    # Secret that holds the certificate. Empty = "<release>-helpdesk-tls".
+    secretName: ""
+  # ingress-nginx only: proxy-read/send-timeout in seconds. Must be >= oauth2Proxy.upstreamTimeout
+  # (190s), which is >= nginx's proxy_read_timeout (180s): an /ask answer can take minutes.
+  proxyTimeoutSeconds: 200
+  # More annotations, e.g. for another controller or ingress-nginx's own settings.
+  annotations: {}
+
+# NetworkPolicies (T5.5): default deny plus the paths each component needs. The destinations
+# outside the release are set here (and per environment). Needs a CNI that enforces them.
+networkPolicy:
+  enabled: true
+  # DNS: all pods may resolve names.
+  dns:
+    port: 53
+    to:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+        podSelector: {matchLabels: {k8s-app: kube-dns}}
+  # Who may reach oauth2-proxy: the ingress controller's pods.
+  ingressController:
+    from:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
+  # Who may scrape the metrics ports (assistant 9090, MCP servers 8081/8082). Empty = nobody.
+  # Example for kube-prometheus-stack:
+  #   from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+  monitoring:
+    from: []
+  # The OIDC issuer (K1/K2): oauth2-proxy (discovery, token endpoint) and the assistant (signing
+  # keys). Default: any public address on 443. Narrow it to the IdP's addresses where possible.
+  oidc:
+    port: 443
+    to:
+      - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}
+  # Ollama (ollama.url). C11c replaces this with the in-chart StatefulSet's pods.
+  ollama:
+    port: 11434
+    to:
+      - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ollama}}
+  # OTLP collector (global.otlpEndpoint). Required when an endpoint is set.
+  otlp:
+    ports: [4317, 4318]
+    to: []
+  # Postgres for the Java ticket server and the request-log server. Required (set per environment).
+  postgres:
+    tickets:
+      port: 5432
+      to: []
+    requestLog:
+      port: 5432
+      to: []
+
+# External Secrets Operator (T5.7): creates the Secrets named under "secrets" from the secret
+# store, so no credential is in a values file. Each Secret reads one remote entry
+# <remotePrefix>/<entry> (mcp-tokens, tickets-db, request-log-db, oauth2-proxy) whose properties
+# are the keys named under "secrets". Set enabled=false to provide the Secrets another way
+# (Sealed Secrets, or by hand).
+externalSecrets:
+  enabled: true
+  apiVersion: external-secrets.io/v1
+  refreshInterval: 1h
+  storeRef:
+    kind: ClusterSecretStore
+    name: ""
+  # Where the entries live in the store, e.g. helpdesk/prod.
+  remotePrefix: ""
+  # Also fetch the database migration user (optional keys, B4/B8). Needs those properties in the store.
+  migrationCredentials: false
 
 # OIDC provider (K1/K2). The issuer must be reachable from the pods: the assistant fetches the
 # signing keys and oauth2-proxy uses discovery.
@@ -139,7 +226,7 @@ assistant:
   nodeSelector: {}
   tolerations: []
   affinity: {}
-  # C11b fills these in (runAsNonRoot, readOnlyRootFilesystem, drop ALL, seccomp RuntimeDefault).
+  # Merged over global.podSecurityContext / global.securityContext (same for every component).
   podSecurityContext: {}
   securityContext: {}
 
@@ -229,7 +316,7 @@ requestLogServer:
   securityContext: {}
 
 # Web UI: static files behind nginx, which proxies the API to the assistant with the access token
-# from oauth2-proxy (K2). Only oauth2-proxy may reach it (C11b NetworkPolicy).
+# from oauth2-proxy (K2). Only oauth2-proxy may reach it (NetworkPolicy).
 ui:
   image:
     name: ui
@@ -273,7 +360,7 @@ oauth2Proxy:
   # Keycloak access tokens live 5 minutes: refresh them before they expire.
   cookieRefresh: 4m
   cookieExpire: 10h
-  # Timeout chain: Ingress (C11b) >= this >= nginx proxy_read_timeout (180s in the UI image).
+  # Timeout chain: Ingress (ingress.proxyTimeoutSeconds) >= this >= nginx proxy_read_timeout (180s in the UI image).
   upstreamTimeout: 190s
   # Optional: also end the provider session on sign-out. For Keycloak:
   # <issuer>/protocol/openid-connect/logout?id_token_hint={id_token}
