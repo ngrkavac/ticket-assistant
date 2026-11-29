@@ -6,7 +6,8 @@
 # from the secret store (externalSecrets below).
 
 global:
-  # The release workflow (C13) deploys every main build to staging with its sha-<short> tag.
+  # The release workflow (C13) deploys every release tag (v1.2.3) to staging first, with --set
+  # global.imageTag=1.2.3. Empty = the chart's appVersion.
   imageTag: ""
   tracingSamplingProbability: "1.0"
 
@@ -59,6 +60,9 @@ postgres:
       retentionPolicy: 7d
 
 networkPolicy:
+  # Prometheus may scrape the metrics ports (kube-prometheus-stack's namespace: placeholder).
+  monitoring:
+    from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
   # The Kubernetes API server (kubectl get endpoints kubernetes): placeholder address.
   kubeApi:
     to: [{ipBlock: {cidr: 10.96.0.1/32}}]
@@ -67,6 +71,15 @@ externalSecrets:
   storeRef:
     name: helpdesk-secret-store
   remotePrefix: helpdesk/staging
+
+# Prometheus Operator (kube-prometheus-stack in the "monitoring" namespace; placeholders).
+monitoring:
+  podMonitors:
+    enabled: true
+    labels: {release: kube-prometheus-stack}
+  prometheusRule:
+    enabled: true
+    labels: {release: kube-prometheus-stack}
 
 ui:
   replicas: 1

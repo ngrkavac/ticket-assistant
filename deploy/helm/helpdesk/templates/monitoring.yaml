@@ -1,0 +1,53 @@
+{{- /*
+Prometheus Operator objects (T4.5), only with monitoring.podMonitors / monitoring.prometheusRule
+enabled; the CRDs (kube-prometheus-stack) must exist.
+
+PodMonitors, not ServiceMonitors: the Services expose no metrics ports (the assistant's management
+port 9090 is for probes and scraping, not for other services), and a PodMonitor scrapes every
+replica. NetworkPolicies only let the namespaces in networkPolicy.monitoring.from reach those
+ports (validate.yaml refuses to render without it). The Python ticket server has no metrics
+endpoint (B11 covers the Java servers), so it gets no PodMonitor.
+*/ -}}
+{{- $m := .Values.monitoring -}}
+{{- if $m.podMonitors.enabled }}
+{{- $targets := list (dict "component" "assistant" "port" "management") (dict "component" "request-log-mcp-server" "port" "http") -}}
+{{- if eq .Values.ticketServer.implementation "java" -}}
+{{- $targets = prepend $targets (dict "component" "ticket-mcp-server" "port" "http") -}}
+{{- end -}}
+{{- range $t := $targets }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "helpdesk.componentName" (dict "root" $ "component" $t.component) }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" $t.component) | nindent 4 }}
+    {{- with $m.podMonitors.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" (dict "root" $ "component" $t.component) | nindent 6 }}
+  podMetricsEndpoints:
+    - port: {{ $t.port }}
+      path: /actuator/prometheus
+      interval: {{ $m.podMonitors.interval }}
+{{- end }}
+{{- end }}
+{{- if $m.prometheusRule.enabled }}
+{{- /* alerts/prometheusrule.yaml is a copy of deploy/observability/prometheusrule.yaml (check.sh keeps them equal). */ -}}
+{{- $rule := .Files.Get "alerts/prometheusrule.yaml" | fromYaml }}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "helpdesk.fullname" . }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "alerts") | nindent 4 }}
+    {{- with $m.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  {{- toYaml $rule.spec | nindent 2 }}
+{{- end }}

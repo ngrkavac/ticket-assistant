@@ -1,0 +1,197 @@
+# Alerts for the helpdesk stack (T4.5). Needs the Prometheus Operator CRDs (kube-prometheus-stack).
+#
+#   kubectl apply -n <prometheus-rules-namespace> -f deploy/observability/prometheusrule.yaml
+#
+# Set metadata.labels to whatever your Prometheus' ruleSelector matches (kube-prometheus-stack
+# default: `release: <helm release name of the stack>`).
+#
+# Metrics come from contract K9 plus the standard Spring Boot ones. Every series carries
+# application=assistant | ticket-mcp-server-java | request-log-mcp-server, so the rules do not depend
+# on how Prometheus labels the scrape targets (job names). Prerequisites:
+#   - Prometheus can scrape the assistant (management port 9090) and both MCP servers
+#     (/actuator/prometheus). The chart's NetworkPolicy allows that only for the namespaces listed
+#     in networkPolicy.monitoring.from (empty by default = nobody can scrape yet).
+#   - kube-state-metrics, for the readiness-flapping alert (kube_pod_status_ready).
+#
+# Thresholds are the plan's (T4.5); they are starting points for the pilot, tune them with real
+# traffic. The `for:` durations avoid paging on a single bad scrape.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: helpdesk
+  labels:
+    app.kubernetes.io/part-of: helpdesk
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: helpdesk.availability
+      rules:
+        - alert: HelpdeskHigh5xxRate
+          # More than 2 % of the requests of a service end in a 5xx. The traffic floor (0.05 req/s,
+          # about 3 per minute) keeps one failed request on a quiet system from alerting.
+          expr: |
+            (
+              sum by (application) (rate(http_server_requests_seconds_count{status=~"5.."}[5m]))
+              /
+              sum by (application) (rate(http_server_requests_seconds_count[5m]))
+            ) > 0.02
+            and
+            sum by (application) (rate(http_server_requests_seconds_count[5m])) > 0.05
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $labels.application }}: more than 2 % of requests fail with 5xx"
+            description: >-
+              {{ $labels.application }} answered {{ $value | humanizePercentage }} of its requests
+              with a 5xx status over the last 5 minutes. Look at the logs by traceId and at the
+              "Errors" row of the Grafana dashboard.
+
+        - alert: AssistantReadinessFlapping
+          # The readiness probe covers the ticket MCP server and Ollama (A13). Changing state more
+          # than four times in 15 minutes means a dependency is unstable.
+          expr: |
+            sum by (namespace, pod) (
+              changes(kube_pod_status_ready{condition="true", pod=~".*-assistant-.*"}[15m])
+            ) > 4
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Assistant pod {{ $labels.pod }} keeps going ready and unready"
+            description: >-
+              {{ $labels.pod }} changed its readiness {{ $value }} times in 15 minutes. Check
+              /actuator/health on the management port: ticketsMcp, ollama (is the model pulled
+              and loaded?) and knowledgeBase.
+
+        - alert: AssistantNotReady
+          expr: |
+            sum by (namespace) (kube_pod_status_ready{condition="true", pod=~".*-assistant-.*"}) == 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "No assistant pod is ready in {{ $labels.namespace }}"
+            description: >-
+              Every assistant pod fails its readiness probe, so /ask is unavailable. See the
+              readiness group (ticket MCP server, Ollama, knowledge base).
+
+    - name: helpdesk.assistant
+      rules:
+        - alert: AssistantAskLatencyHigh
+          # helpdesk_ask_seconds only counts asks that reached the model (K9).
+          expr: |
+            histogram_quantile(0.95,
+              sum by (le) (rate(helpdesk_ask_seconds_bucket{application="assistant"}[5m]))
+            ) > 30
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "/ask p95 latency is above 30 s"
+            description: >-
+              p95 of helpdesk_ask_seconds is {{ $value | humanizeDuration }}. Usual causes: Ollama
+              overloaded (see helpdesk.max-concurrent-requests against OLLAMA_NUM_PARALLEL), a
+              model swapped out of memory, or slow ticket tools.
+
+        - alert: AssistantAsksRejected
+          # 429s from /ask: reason=busy (no free slot within queue-wait) or rate_limit (per user).
+          expr: sum by (reason) (rate(helpdesk_ask_rejected_total[5m])) > 0.1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: "/ask answers 429 (reason {{ $labels.reason }}) more than 6 times a minute"
+            description: >-
+              reason=busy: the concurrency limit is reached, add Ollama capacity or assistant
+              replicas. reason=rate_limit: one or a few users hit the per-user limit, which can
+              be a script or an abusive client.
+
+        - alert: AssistantToolDenialsSpike
+          # A denial means the model asked for another customer's data than the user may see. A few
+          # happen; a burst can be a prompt-injection attempt.
+          expr: sum by (tool) (increase(helpdesk_tool_denied_total[10m])) > 10
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Tool {{ $labels.tool }} was denied {{ $value | printf \"%.0f\" }} times in 10 minutes"
+            description: >-
+              The assistant refused tool calls outside the caller's customer scope. Possible
+              prompt-injection attempt. Find the requests by the hashed user (sub) in the logs; the
+              audit trail is in the request log.
+
+        - alert: AssistantToolErrors
+          expr: |
+            sum by (tool) (rate(helpdesk_tool_calls_total{outcome="error"}[10m]))
+            /
+            sum by (tool) (rate(helpdesk_tool_calls_total[10m])) > 0.2
+            and
+            sum by (tool) (rate(helpdesk_tool_calls_total[10m])) > 0.02
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: "More than 20 % of {{ $labels.tool }} tool calls fail"
+            description: >-
+              Tool calls fail ({{ $value | humanizePercentage }}) for a reason other than a denial.
+              Unknown ticket ids are expected now and then; a sustained rate points at the ticket
+              MCP server or its database.
+
+        - alert: RequestLogWritesLost
+          # The request log is best effort: the assistant drops writes instead of slowing /ask.
+          # Any drop or failure is a gap in the audit trail.
+          expr: sum by (outcome) (increase(helpdesk_requestlog_writes_total{outcome=~"dropped|failed"}[10m])) > 0
+          for: 0m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Request-log writes {{ $labels.outcome }}: {{ $value | printf \"%.0f\" }} in 10 minutes"
+            description: >-
+              Requests were not stored. failed: the request-log server or its database is down or
+              rejects the write; dropped: the write queue is full (REQUEST_LOG_QUEUE_CAPACITY).
+              The request-log MCP server is not in the readiness group, so this alert is the only
+              signal.
+
+    - name: helpdesk.database
+      rules:
+        - alert: DatabaseConnectionPoolSaturated
+          # Hikari pools of the ticket server (tickets DB) and the request-log server (Postgres).
+          expr: |
+            max by (application, pool) (hikaricp_connections_active)
+            /
+            max by (application, pool) (hikaricp_connections_max) > 0.85
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $labels.application }}: connection pool {{ $labels.pool }} is over 85 % used"
+            description: >-
+              {{ $value | humanizePercentage }} of the pool's connections are in use. Requests
+              queue for a connection and time out when it reaches 100 %. Check slow queries, then
+              the pool size against Postgres max_connections (all replicas together).
+
+        - alert: DatabaseConnectionsPending
+          expr: max by (application, pool) (hikaricp_connections_pending) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "{{ $labels.application }}: threads wait for a database connection"
+            description: >-
+              Threads of {{ $labels.application }} have waited for a free connection of pool
+              {{ $labels.pool }} for 5 minutes: the pool is exhausted or the database is slow.
+
+        - alert: RequestLogPurgeStalled
+          # The counter is registered at startup (value 0 until rows are purged), so a missing
+          # series means the request-log server is down or not scraped. How many rows the
+          # retention job deleted is on the dashboard.
+          expr: absent(requestlog_purged_rows_total)
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: "No metrics from the request-log server"
+            description: >-
+              Prometheus has no requestlog_purged_rows_total series. The request-log server is
+              down or not scraped (see networkPolicy.monitoring in the Helm values).

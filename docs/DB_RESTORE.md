@@ -18,7 +18,9 @@ below as a yearly exercise in the provider's own console, and update this page w
 
 - Prerequisites: the CloudNativePG operator (namespace `cnpg-system`), a bucket, and the secret
   store entry `<remotePrefix>/postgres-backup` with `ACCESS_KEY_ID` and `ACCESS_SECRET_KEY`.
-  Entries `tickets-db` and `request-log-db` hold `username` and `password` (the database owner).
+  Entries `tickets-db` and `request-log-db` hold `username` and `password` (the application's
+  login role, `postgres.cloudnativepg.appUsers`) and `migration-username` and `migration-password`
+  (the database owner, `postgres.cloudnativepg.owners`, which Flyway runs as).
 - RPO: the WAL is archived continuously, so a restore can reach any moment inside the retention
   window (`postgres.cloudnativepg.backup.retentionPolicy`, default 30d), usually losing under a
   minute of writes.
