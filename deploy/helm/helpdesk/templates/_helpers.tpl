@@ -232,3 +232,68 @@ http://{{ include "helpdesk.componentName" (dict "root" . "component" "request-l
 {{- define "helpdesk.uiUrl" -}}
 http://{{ include "helpdesk.componentName" (dict "root" . "component" "ui") }}:8080
 {{- end -}}
+
+{{/* T3.6: Ollama URL the assistant uses: the in-chart Service, or ollama.url when ollama.enabled=false. */}}
+{{- define "helpdesk.ollamaUrl" -}}
+{{- if .Values.ollama.enabled -}}
+http://{{ include "helpdesk.componentName" (dict "root" . "component" "ollama") }}:11434
+{{- else -}}
+{{- required "ollama.url is required when ollama.enabled=false" .Values.ollama.url -}}
+{{- end -}}
+{{- end -}}
+
+{{/*
+T2.7: JDBC URL of the tickets / request-log database: the in-chart CloudNativePG cluster
+(postgres.mode=cloudnativepg; its read-write Service is "<name>-rw"), or the URL from the values
+(postgres.mode=external, a managed Postgres).
+*/}}
+{{- define "helpdesk.ticketsDbUrl" -}}
+{{- if eq .Values.postgres.mode "cloudnativepg" -}}
+jdbc:postgresql://{{ include "helpdesk.componentName" (dict "root" . "component" "tickets-db") }}-rw:5432/tickets
+{{- else -}}
+{{- required "ticketServer.java.db.url is required" .Values.ticketServer.java.db.url -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "helpdesk.requestLogDbUrl" -}}
+{{- if eq .Values.postgres.mode "cloudnativepg" -}}
+jdbc:postgresql://{{ include "helpdesk.componentName" (dict "root" . "component" "request-log-db") }}-rw:5432/requestlog
+{{- else -}}
+{{- required "requestLogServer.db.url is required" .Values.requestLogServer.db.url -}}
+{{- end -}}
+{{- end -}}
+
+{{/* Ollama settings shared by the server and the model-pull init container (read-only root filesystem: HOME is /tmp). */}}
+{{- define "helpdesk.ollamaCommonEnv" -}}
+- {name: HOME, value: /tmp}
+- {name: OLLAMA_MODELS, value: /models}
+{{- end -}}
+
+{{/* Ollama resources, plus the GPUs when ollama.gpu.enabled. Call with .Values.ollama. */}}
+{{- define "helpdesk.ollamaResources" -}}
+{{- $r := deepCopy .resources -}}
+{{- if .gpu.enabled -}}
+{{- $limits := $r.limits | default dict -}}
+{{- $_ := set $limits .gpu.resourceName (.gpu.count | int) -}}
+{{- $_ := set $r "limits" $limits -}}
+{{- end -}}
+{{- toYaml $r -}}
+{{- end -}}
+
+{{/*
+NetworkPolicy peers of a database: the CloudNativePG pods, or networkPolicy.postgres.<key>.to
+(managed Postgres). Call with (dict "root" $ "key" "tickets" "component" "tickets-db").
+*/}}
+{{- define "helpdesk.postgresTo" -}}
+{{- if eq .root.Values.postgres.mode "cloudnativepg" -}}
+- podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ include "helpdesk.componentName" (dict "root" .root "component" .component) }}
+{{- else -}}
+{{- toYaml (index .root.Values.networkPolicy.postgres .key).to -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "helpdesk.postgresPort" -}}
+{{- if eq .root.Values.postgres.mode "cloudnativepg" -}}5432{{- else -}}{{ (index .root.Values.networkPolicy.postgres .key).port }}{{- end -}}
+{{- end -}}

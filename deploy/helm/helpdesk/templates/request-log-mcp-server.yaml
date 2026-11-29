@@ -37,7 +37,7 @@ spec:
             - name: MCP_ALLOWED_ORIGINS
               value: {{ $v.allowedOrigins | quote }}
             - name: REQUEST_LOG_DB_URL
-              value: {{ required "requestLogServer.db.url is required" $v.db.url | quote }}
+              value: {{ include "helpdesk.requestLogDbUrl" $ | quote }}
             {{- with .Values.secrets.requestLogDb }}
             {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_USER" "secret" .name "key" .userKey) | nindent 12 }}
             {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_PASSWORD" "secret" .name "key" .passwordKey) | nindent 12 }}

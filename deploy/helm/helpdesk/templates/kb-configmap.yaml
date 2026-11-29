@@ -1,0 +1,43 @@
+{{- /*
+Knowledge base (T3.7): the markdown files the assistant indexes at startup, mounted at
+assistant.kb.mountPath (KB_LOCATION=file:<mountPath>/*.md). Content: assistant.kb.files (a map of
+file name to text) when set, otherwise the chart's own kb/*.md (the demo KB, kept identical to
+assistant/src/main/resources/kb by deploy/helm/check.sh). The assistant's pod template carries a
+checksum of this ConfigMap, so a KB change replaces the pods and the new KB is indexed.
+*/ -}}
+{{- if .Values.assistant.kb.enabled }}
+{{- $kb := .Values.assistant.kb -}}
+{{- $files := dict -}}
+{{- if $kb.files -}}
+{{- $files = $kb.files -}}
+{{- else -}}
+{{- range $path, $content := .Files.Glob "kb/*.md" -}}
+{{- $_ := set $files (base $path) ($content | toString) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $files -}}
+{{- fail "assistant.kb has no files: put markdown in assistant.kb.files or kb/*.md, or set assistant.kb.enabled=false to use the KB built into the image" -}}
+{{- end -}}
+{{- $bytes := 0 -}}
+{{- range $name, $content := $files -}}
+{{- if not (hasSuffix ".md" $name) -}}
+{{- fail (printf "assistant.kb.files: %q must end in .md (the assistant reads %s/*.md)" $name $kb.mountPath) -}}
+{{- end -}}
+{{- $bytes = add $bytes (len $content) -}}
+{{- end -}}
+{{- if gt (int $bytes) (int $kb.maxBytes) -}}
+{{- fail (printf "The knowledge base is %d bytes, over assistant.kb.maxBytes (%d). It is held in memory by the assistant (SimpleVectorStore) and in a ConfigMap (1 MiB limit): move to a vector database such as pgvector instead of raising the limit." (int $bytes) (int $kb.maxBytes)) -}}
+{{- end }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "helpdesk.fullname" $ }}-kb
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "assistant") | nindent 4 }}
+data:
+  {{- range $name, $content := $files }}
+  {{ $name }}: |-
+    {{- $content | nindent 4 }}
+  {{- end }}
+{{- end }}

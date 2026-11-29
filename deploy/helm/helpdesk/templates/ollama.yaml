@@ -1,0 +1,156 @@
+{{- /*
+Ollama (T3.6): the LLM server as a StatefulSet. Every replica has its own PVC for the models
+(volumeClaimTemplates), so the model is pulled by an init container in each pod (a single pull Job
+could only fill one of the PVCs). The pull is skipped when the pinned model is already on the
+volume. Settings that make the capacity predictable:
+  OLLAMA_NUM_PARALLEL   chats served at once per replica (validate.yaml keeps assistant demand below
+                        replicas x numParallel)
+  OLLAMA_KEEP_ALIVE=-1  the model stays in memory
+  OLLAMA_CONTEXT_LENGTH num_ctx for every request: system prompt + RAG context + tool schemas. The
+                        KV cache grows with contextLength x numParallel, so size memory for both.
+Needs a GPU node pool for production speed: ollama.gpu, nodeSelector and tolerations.
+*/ -}}
+{{- if .Values.ollama.enabled }}
+{{- $v := .Values.ollama -}}
+{{- $ctx := dict "root" $ "component" "ollama" "values" $v -}}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "helpdesk.componentName" $ctx }}
+  labels:
+    {{- include "helpdesk.labels" $ctx | nindent 4 }}
+spec:
+  serviceName: {{ include "helpdesk.componentName" $ctx }}-headless
+  replicas: {{ $v.capacity.replicas }}
+  # Start and replace all replicas without waiting for each to pull its model.
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      {{- include "helpdesk.selectorLabels" $ctx | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "helpdesk.labels" $ctx | nindent 8 }}
+      {{- with $v.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      {{- include "helpdesk.podSpecCommon" $ctx | trim | nindent 6 }}
+      {{- if $v.pullModel }}
+      initContainers:
+        - name: pull-model
+          image: {{ include "helpdesk.image" (dict "root" $ "image" $v.image) }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          securityContext:
+            {{- include "helpdesk.securityContext" $ctx | nindent 12 }}
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              # The client commands need a server: run a temporary one on 127.0.0.1 for the pull.
+              ollama serve &
+              server=$!
+              until ollama list >/dev/null 2>&1; do sleep 1; done
+              if ollama show "$MODEL" >/dev/null 2>&1; then
+                echo "model $MODEL is already on the volume"
+              else
+                ollama pull "$MODEL"
+              fi
+              kill "$server"
+              wait "$server" || true
+          env:
+            - {name: MODEL, value: {{ $.Values.ollama.model | quote }}}
+            {{- include "helpdesk.ollamaCommonEnv" $ | nindent 12 }}
+            # `ollama show` and `ollama pull` talk to the temporary server on this address.
+            - {name: OLLAMA_HOST, value: "127.0.0.1:11434"}
+          resources:
+            {{- toYaml $v.pullResources | nindent 12 }}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            {{- include "helpdesk.tmpVolumeMount" $ | nindent 12 }}
+      {{- end }}
+      containers:
+        - name: ollama
+          image: {{ include "helpdesk.image" (dict "root" $ "image" $v.image) }}
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          securityContext:
+            {{- include "helpdesk.securityContext" $ctx | nindent 12 }}
+          ports:
+            - {name: http, containerPort: 11434}
+          env:
+            {{- include "helpdesk.ollamaCommonEnv" $ | nindent 12 }}
+            - {name: OLLAMA_HOST, value: "0.0.0.0:11434"}
+            - {name: OLLAMA_NUM_PARALLEL, value: {{ $v.capacity.numParallel | quote }}}
+            - {name: OLLAMA_KEEP_ALIVE, value: "-1"}
+            - {name: OLLAMA_CONTEXT_LENGTH, value: {{ $v.contextLength | quote }}}
+            - {name: OLLAMA_MAX_LOADED_MODELS, value: "1"}
+            {{- with $v.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          # /api/tags answers as soon as the server runs; the model is on the volume by then (the
+          # init container pulled it) and the assistant's own readiness checks that it is listed.
+          startupProbe:
+            httpGet: {path: /api/tags, port: http}
+            periodSeconds: 5
+            failureThreshold: {{ $v.startupFailureThreshold }}
+            timeoutSeconds: 3
+          readinessProbe:
+            httpGet: {path: /api/tags, port: http}
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /api/tags, port: http}
+            periodSeconds: 20
+            failureThreshold: 3
+            timeoutSeconds: 5
+          {{- include "helpdesk.lifecycle" $v | trim | nindent 10 }}
+          resources:
+            {{- include "helpdesk.ollamaResources" $v | nindent 12 }}
+          volumeMounts:
+            - {name: models, mountPath: /models}
+            {{- include "helpdesk.tmpVolumeMount" $ | nindent 12 }}
+      volumes:
+        {{- include "helpdesk.tmpVolume" $ | nindent 8 }}
+  volumeClaimTemplates:
+    - metadata:
+        name: models
+        labels:
+          {{- include "helpdesk.selectorLabels" $ctx | nindent 10 }}
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with $v.storage.storageClass }}
+        storageClassName: {{ . | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ $v.storage.size }}
+---
+# Clients use this Service; it spreads the chats over the replicas.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "helpdesk.componentName" $ctx }}
+  labels:
+    {{- include "helpdesk.labels" $ctx | nindent 4 }}
+spec:
+  selector:
+    {{- include "helpdesk.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - {name: http, port: 11434, targetPort: http}
+---
+# The StatefulSet's governing Service (stable pod names).
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "helpdesk.componentName" $ctx }}-headless
+  labels:
+    {{- include "helpdesk.labels" $ctx | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "helpdesk.selectorLabels" $ctx | nindent 4 }}
+  ports:
+    - {name: http, port: 11434, targetPort: http}
+{{- include "helpdesk.pdb" $ctx }}
+{{- end }}
