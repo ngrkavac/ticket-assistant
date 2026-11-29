@@ -5,8 +5,13 @@ Postgres (postgres.mode=external, backups and point-in-time recovery by the prov
 
 One cluster per database (tickets, request log), as in docker-compose: separate credentials and
 separate failure and restore domains. Each cluster:
-  - bootstraps its database and owner from the Secret under "secrets" (type basic-auth: the
-    ExternalSecret sets it), so the owner is the application user and Flyway runs as that user;
+  - bootstraps its database and owner from the Secret "<secrets.*Db.name>-owner" (type basic-auth,
+    from the store's migration-username and migration-password): the owner is the migration user
+    that Flyway runs as (the Java servers' prod profile requires it to differ from the application
+    user);
+  - creates the application's login role (postgres.cloudnativepg.appUsers) with the password from
+    the Secret "<secrets.*Db.name>" (type basic-auth), which the pods use as TICKETS_DB_USER /
+    REQUEST_LOG_DB_USER;
   - archives WAL continuously and takes a base backup on postgres.cloudnativepg.backup.schedule to
     S3-compatible object storage (barman), keeping them for backup.retentionPolicy;
   - can be created from such a backup instead of empty (postgres.cloudnativepg.recovery), which is
@@ -15,9 +20,9 @@ separate failure and restore domains. Each cluster:
 {{- if eq .Values.postgres.mode "cloudnativepg" }}
 {{- $pg := .Values.postgres.cloudnativepg -}}
 {{- $s := .Values.secrets -}}
-{{- $dbs := list (dict "component" "request-log-db" "database" "requestlog" "owner" $pg.owners.requestLog "secret" $s.requestLogDb.name) -}}
+{{- $dbs := list (dict "component" "request-log-db" "database" "requestlog" "owner" $pg.owners.requestLog "appUser" $pg.appUsers.requestLog "secret" $s.requestLogDb.name) -}}
 {{- if eq .Values.ticketServer.implementation "java" -}}
-{{- $dbs = prepend $dbs (dict "component" "tickets-db" "database" "tickets" "owner" $pg.owners.tickets "secret" $s.ticketsDb.name) -}}
+{{- $dbs = prepend $dbs (dict "component" "tickets-db" "database" "tickets" "owner" $pg.owners.tickets "appUser" $pg.appUsers.tickets "secret" $s.ticketsDb.name) -}}
 {{- end -}}
 {{- range $db := $dbs }}
 {{- $name := include "helpdesk.componentName" (dict "root" $ "component" $db.component) -}}
@@ -36,6 +41,10 @@ spec:
   instances: {{ $pg.instances }}
   imageName: {{ $pg.imageName }}
   primaryUpdateStrategy: unsupervised
+  {{- if $.Values.monitoring.podMonitors.enabled }}
+  monitoring:
+    enablePodMonitor: true
+  {{- end }}
   storage:
     size: {{ $pg.storage.size }}
     {{- with $pg.storage.storageClass }}
@@ -70,7 +79,7 @@ spec:
       database: {{ $db.database }}
       owner: {{ $db.owner }}
       secret:
-        name: {{ $db.secret }}
+        name: {{ $db.secret }}-owner
       {{- with $pg.recovery.targetTime }}
       recoveryTarget:
         targetTime: {{ . | quote }}
@@ -94,8 +103,17 @@ spec:
       database: {{ $db.database }}
       owner: {{ $db.owner }}
       secret:
-        name: {{ $db.secret }}
+        name: {{ $db.secret }}-owner
   {{- end }}
+  # The application's login role (DML only). The owner above is the migration user that Flyway
+  # runs as; after each migration it grants this role its table rights (B4, B8).
+  managed:
+    roles:
+      - name: {{ $db.appUser }}
+        ensure: present
+        login: true
+        passwordSecret:
+          name: {{ $db.secret }}
   {{- if $pg.backup.enabled }}
   backup:
     retentionPolicy: {{ $pg.backup.retentionPolicy | quote }}

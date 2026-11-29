@@ -5,9 +5,9 @@ name: Helm
 on:
   push:
     branches: [main]
-    paths: [deploy/helm/**, .github/workflows/helm.yml]
+    paths: [deploy/helm/**, deploy/observability/prometheusrule.yaml, .github/workflows/helm.yml]
   pull_request:
-    paths: [deploy/helm/**, .github/workflows/helm.yml]
+    paths: [deploy/helm/**, deploy/observability/prometheusrule.yaml, .github/workflows/helm.yml]
 # Least privilege for GITHUB_TOKEN.
 permissions:
   contents: read

@@ -75,8 +75,9 @@ networkPolicy:
   ingressController:
     from:
       - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ingress-nginx}}
-  # Who may scrape the metrics ports (assistant 9090, MCP servers 8081/8082). Empty = nobody.
-  # Example for kube-prometheus-stack:
+  # Who may scrape the metrics ports (assistant 9090, MCP servers 8081/8082, CloudNativePG 9187).
+  # Empty = nobody. The environment files set it for kube-prometheus-stack in the "monitoring"
+  # namespace; the chart refuses to render with monitoring.podMonitors enabled and this empty.
   #   from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
   monitoring:
     from: []
@@ -127,6 +128,25 @@ networkPolicy:
       port: 443
       to:
         - ipBlock: {cidr: 0.0.0.0/0, except: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]}
+
+# Prometheus Operator objects (T4.5; needs the CRDs, i.e. kube-prometheus-stack). Off by default so
+# the chart installs without them; the environment files turn them on.
+monitoring:
+  # PodMonitors for the assistant (management port 9090, /actuator/prometheus) and the MCP servers
+  # (/actuator/prometheus on 8081/8082), and for the CloudNativePG clusters (their own pod monitor).
+  # Pods, not Services: the Services expose no metrics ports. Requires networkPolicy.monitoring.from.
+  podMonitors:
+    enabled: false
+    interval: 30s
+    # Must match the podMonitorSelector of your Prometheus (kube-prometheus-stack default:
+    # release: <helm release name of the stack>).
+    labels: {}
+  # The alert rules of deploy/observability/prometheusrule.yaml (the chart ships a copy in
+  # alerts/, kept identical by check.sh), one PrometheusRule in the release's namespace.
+  prometheusRule:
+    enabled: false
+    # Must match the ruleSelector of your Prometheus.
+    labels: {}
 
 # External Secrets Operator (T5.7): creates the Secrets named under "secrets" from the secret
 # store, so no credential is in a values file. Each Secret reads one remote entry
@@ -267,11 +287,17 @@ postgres:
     imageName: ghcr.io/cloudnative-pg/postgresql:17.5
     # Primary plus standbys; 2 or more survive the loss of a node.
     instances: 2
-    # Database owner = the application user, so Flyway runs as the owner. These names must match
-    # the "username" stored in the secret store entries (tickets-db, request-log-db).
+    # Database owner = the migration user: Flyway runs as it (DDL) and grants the application user
+    # its table rights. Must match migration-username in the secret store entries (tickets-db,
+    # request-log-db). The Java servers' prod profile requires it to differ from the application user.
     owners:
-      tickets: tickets
-      requestLog: requestlog
+      tickets: tickets_migrator
+      requestLog: requestlog_migrator
+    # The application's login role (DML only), created by CloudNativePG with the password of the
+    # Secret under "secrets". Must match the "username" in the same store entries.
+    appUsers:
+      tickets: tickets_app
+      requestLog: requestlog_app
     storage:
       size: 20Gi
       storageClass: ""
@@ -320,7 +346,7 @@ assistant:
   # Used only when hpa.enabled is false.
   replicas: 2
   # helpdesk.max-concurrent-requests: /ask calls one pod sends to Ollama at the same time
-  # (more wait briefly, then get 503 with Retry-After).
+  # (more wait briefly, then get 429 "busy" with Retry-After; the per-user rate limit also answers 429).
   maxConcurrentRequests: 2
   # Ports (K7): app 8080, management (actuator) 9090.
   managementPort: 9090
@@ -339,6 +365,9 @@ assistant:
     # Size guard: the assistant indexes the KB into an in-memory vector store at every start. Above
     # this many bytes the chart refuses to render: move to a vector database (pgvector) instead.
     maxBytes: 262144
+  # KB_MAX_CHUNKS_WARN: the assistant logs a WARN when indexing yields more chunks than this
+  # (0 = off). A sign that the in-memory vector store is outgrown.
+  kbMaxChunksWarn: 1000
   resources:
     requests: {cpu: "1", memory: 1536Mi}
     # The JVM takes 75% of the limit as heap (MaxRAMPercentage in the image). The rest is for the

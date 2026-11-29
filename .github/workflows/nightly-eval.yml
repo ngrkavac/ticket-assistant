@@ -1,0 +1,124 @@
+name: Nightly LLM eval
+# T6.7: runs the 30 golden questions of eval/ (A20) against the staging assistant every night, so a
+# model, prompt or retrieval regression shows up the next morning. The job fails when the runner
+# exits non-zero (eval/README.md: 1 regression, 2 configuration error, 3 assistant unusable); the
+# failed run is the alert (GitHub notifies whoever owns the schedule), and eval-report.json is
+# attached to the run in every case.
+#
+# The staging assistant is reached through `kubectl port-forward`: the public host is behind
+# oauth2-proxy, which takes no bearer tokens, and the assistant has no other public address.
+#
+# Environment "staging" (Settings > Environments):
+#   secret   KUBE_CONFIG            kubeconfig that may port-forward to the assistant Service and read
+#                                   the Deployment (get pods, pods/portforward, get deployments).
+#   secret   EVAL_WRITER_USER, EVAL_WRITER_PASSWORD
+#                                   OIDC test user with helpdesk-agent + tickets-write, customers ["*"].
+#   secret   EVAL_READER_USER, EVAL_READER_PASSWORD
+#                                   OIDC test user with helpdesk-agent only, customers ["acme"].
+#   secret   EVAL_CLIENT_SECRET     optional, when the test client is confidential.
+#   variable EVAL_TOKEN_URL         the issuer's token endpoint (.../protocol/openid-connect/token).
+#   variable EVAL_CLIENT_ID         a staging-only client with direct access grants (password grant).
+#   variable KUBE_NAMESPACE         optional, default helpdesk-staging.
+# The staging ticket database must hold the demo data set the questions use (eval/README.md), and
+# the test client's access tokens must live long enough for a whole run (a run on CPU takes tens of
+# minutes; Keycloak's default is 5 minutes). Test credentials only: they never leave this job.
+on:
+  schedule:
+    - cron: "17 2 * * *"
+  workflow_dispatch:
+    inputs:
+      min_pass_rate:
+        description: Minimum pass rate (default 0.9)
+        type: string
+        default: "0.9"
+permissions:
+  contents: read
+concurrency:
+  group: nightly-eval
+  cancel-in-progress: false
+# Actions are pinned by commit SHA (tag in the comment); Renovate keeps both up to date.
+jobs:
+  eval:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    environment: staging
+    env:
+      NAMESPACE: ${{ vars.KUBE_NAMESPACE || 'helpdesk-staging' }}
+      EVAL_ASSISTANT_URL: http://127.0.0.1:8080
+      EVAL_REQUIRE_ALL: "true"
+      EVAL_MIN_PASS_RATE: ${{ inputs.min_pass_rate || '0.9' }}
+      EVAL_TIMEOUT_SECONDS: "150"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with: {version: 0.12.22, enable-cache: true, cache-dependency-glob: "eval/uv.lock"}
+      - name: Cluster access
+        env: {KUBE_CONFIG: "${{ secrets.KUBE_CONFIG }}"}
+        run: |
+          [ -n "$KUBE_CONFIG" ] || { echo "::error::secret KUBE_CONFIG is not set in the staging environment"; exit 2; }
+          umask 077
+          printf '%s' "$KUBE_CONFIG" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      # What is being evaluated: the model tag and the image tag, copied into the report.
+      - name: Model label
+        run: |
+          model=$(kubectl -n "$NAMESPACE" get deployment helpdesk-assistant \
+            -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OLLAMA_MODEL")].value}')
+          image=$(kubectl -n "$NAMESPACE" get deployment helpdesk-assistant \
+            -o jsonpath='{.spec.template.spec.containers[0].image}')
+          echo "EVAL_MODEL_LABEL=${model} (${image##*:})" >> "$GITHUB_ENV"
+      - name: Reach the assistant
+        run: |
+          nohup kubectl -n "$NAMESPACE" port-forward service/helpdesk-assistant 8080:8080 > port-forward.log 2>&1 &
+          for _ in $(seq 1 30); do
+            curl -s -o /dev/null http://127.0.0.1:8080/ && exit 0
+            sleep 2
+          done
+          cat port-forward.log
+          echo "::error::the assistant is not reachable through the port-forward"
+          exit 3
+      # Password grant for the two test users. The tokens are masked in the log.
+      - name: Tokens
+        env:
+          TOKEN_URL: ${{ vars.EVAL_TOKEN_URL }}
+          CLIENT_ID: ${{ vars.EVAL_CLIENT_ID }}
+          CLIENT_SECRET: ${{ secrets.EVAL_CLIENT_SECRET }}
+          WRITER_USER: ${{ secrets.EVAL_WRITER_USER }}
+          WRITER_PASSWORD: ${{ secrets.EVAL_WRITER_PASSWORD }}
+          READER_USER: ${{ secrets.EVAL_READER_USER }}
+          READER_PASSWORD: ${{ secrets.EVAL_READER_PASSWORD }}
+        run: |
+          token() {
+            local args=(--fail --silent --show-error --data-urlencode "grant_type=password"
+              --data-urlencode "client_id=$CLIENT_ID" --data-urlencode "username=$1" --data-urlencode "password=$2")
+            [ -z "$CLIENT_SECRET" ] || args+=(--data-urlencode "client_secret=$CLIENT_SECRET")
+            curl "${args[@]}" "$TOKEN_URL" | jq -er .access_token
+          }
+          for var in TOKEN_URL CLIENT_ID WRITER_USER WRITER_PASSWORD READER_USER READER_PASSWORD; do
+            [ -n "${!var}" ] || { echo "::error::$var is not set in the staging environment"; exit 2; }
+          done
+          writer=$(token "$WRITER_USER" "$WRITER_PASSWORD")
+          reader=$(token "$READER_USER" "$READER_PASSWORD")
+          echo "::add-mask::$writer"
+          echo "::add-mask::$reader"
+          echo "EVAL_TOKEN=$writer" >> "$GITHUB_ENV"
+          echo "EVAL_TOKEN_READONLY=$reader" >> "$GITHUB_ENV"
+      - name: Run the eval
+        working-directory: eval
+        run: uv run python run_eval.py --output eval-report.json
+      - name: Summary
+        if: always()
+        working-directory: eval
+        run: |
+          [ -f eval-report.json ] || exit 0
+          jq -r '"### LLM eval: pass rate \(.summary.pass_rate) (passed \(.summary.passed) of \(.summary.total), failed \(.summary.failed), errors \(.summary.errors), skipped \(.summary.skipped))\nModel: \(.model)\nCritical failures: \(.summary.critical_failed | join(", "))"' eval-report.json >> "$GITHUB_STEP_SUMMARY"
+      # Also when the run failed: the report says which questions and why.
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eval-report
+          path: eval/eval-report.json
+          if-no-files-found: warn
+          retention-days: 90

@@ -39,10 +39,15 @@ spec:
             - name: REQUEST_LOG_DB_URL
               value: {{ include "helpdesk.requestLogDbUrl" $ | quote }}
             {{- with .Values.secrets.requestLogDb }}
+            {{- /* The prod profile needs a migration user (DDL) that differs from the application user (B4). */}}
+            {{- $mig := dict "name" .name "user" .migrationUserKey "password" .migrationPasswordKey }}
+            {{- if eq $.Values.postgres.mode "cloudnativepg" }}
+            {{- $mig = dict "name" (printf "%s-owner" .name) "user" "username" "password" "password" }}
+            {{- end }}
             {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_USER" "secret" .name "key" .userKey) | nindent 12 }}
             {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_PASSWORD" "secret" .name "key" .passwordKey) | nindent 12 }}
-            {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_MIGRATION_USER" "secret" .name "key" .migrationUserKey "optional" true) | nindent 12 }}
-            {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_MIGRATION_PASSWORD" "secret" .name "key" .migrationPasswordKey "optional" true) | nindent 12 }}
+            {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_MIGRATION_USER" "secret" $mig.name "key" $mig.user "optional" true) | nindent 12 }}
+            {{- include "helpdesk.secretEnv" (dict "name" "REQUEST_LOG_DB_MIGRATION_PASSWORD" "secret" $mig.name "key" $mig.password "optional" true) | nindent 12 }}
             {{- end }}
             - name: REQUEST_LOG_DB_POOL_SIZE
               value: {{ $v.db.poolSize | quote }}

@@ -63,6 +63,9 @@ postgres:
   mode: external
 
 networkPolicy:
+  # Prometheus may scrape the metrics ports (kube-prometheus-stack's namespace: placeholder).
+  monitoring:
+    from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
   # The managed Postgres addresses (placeholders: the database subnets).
   postgres:
     tickets:
@@ -74,6 +77,18 @@ externalSecrets:
   storeRef:
     name: helpdesk-secret-store
   remotePrefix: helpdesk/prod
+  # The prod profile needs a migration user per database (B4, B8): store properties
+  # migration-username and migration-password in the tickets-db and request-log-db entries.
+  migrationCredentials: true
+
+# Prometheus Operator (kube-prometheus-stack in the "monitoring" namespace; placeholders).
+monitoring:
+  podMonitors:
+    enabled: true
+    labels: {release: kube-prometheus-stack}
+  prometheusRule:
+    enabled: true
+    labels: {release: kube-prometheus-stack}
 
 ui:
   replicas: 2

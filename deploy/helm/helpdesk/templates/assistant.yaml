@@ -51,6 +51,12 @@ spec:
               value: {{ .Values.ollama.model | quote }}
             - name: OLLAMA_NUM_PREDICT
               value: {{ .Values.ollama.numPredict | quote }}
+            # Explicit num_ctx on every chat call: the same value Ollama's OLLAMA_CONTEXT_LENGTH has (A21).
+            - name: OLLAMA_NUM_CTX
+              value: {{ .Values.ollama.contextLength | quote }}
+            # WARN in the log when the KB indexes to more chunks than this (A21).
+            - name: KB_MAX_CHUNKS_WARN
+              value: {{ $v.kbMaxChunksWarn | quote }}
             # helpdesk.max-concurrent-requests (Spring's canonical env form drops the dashes).
             - name: HELPDESK_MAXCONCURRENTREQUESTS
               value: {{ $v.maxConcurrentRequests | quote }}

@@ -83,3 +83,14 @@ Checks that need the whole values tree. Renders nothing; fails the install/templ
 {{- if and .Values.assistant.hpa.enabled (gt (int .Values.assistant.hpa.minReplicas) (int .Values.assistant.hpa.maxReplicas)) -}}
 {{- fail "assistant.hpa.minReplicas must not be greater than assistant.hpa.maxReplicas" -}}
 {{- end -}}
+{{- /* Only once an environment file is given: the defaults fail with the "is required" messages first. */ -}}
+{{- if .Values.oidc.issuerUri -}}
+{{- /* B4/B8: the Java servers' prod profile fails to start without a migration user (DDL) that differs from the application user. */ -}}
+{{- if and (eq .Values.global.springProfile "prod") (eq .Values.postgres.mode "external") .Values.externalSecrets.enabled (not .Values.externalSecrets.migrationCredentials) -}}
+{{- fail "externalSecrets.migrationCredentials must be true with the prod profile: the request-log server (and the Java ticket server) refuse to start without a migration user that differs from the application user (store properties migration-username and migration-password in the tickets-db and request-log-db entries)" -}}
+{{- end -}}
+{{- /* T4.5: the PodMonitors are useless when no scraper may reach the metrics ports. */ -}}
+{{- if and .Values.monitoring.podMonitors.enabled .Values.networkPolicy.enabled (not .Values.networkPolicy.monitoring.from) -}}
+{{- fail "networkPolicy.monitoring.from is required with monitoring.podMonitors.enabled: Prometheus could not reach the metrics ports (or set networkPolicy.enabled=false)" -}}
+{{- end -}}
+{{- end -}}

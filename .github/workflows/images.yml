@@ -2,10 +2,14 @@ name: Images
 # Builds every deployable image, scans it with Trivy and makes a CycloneDX SBOM (T6.2).
 # Pull requests stop there. On main and on version tags the scanned image is pushed to GHCR,
 # signed with cosign (keyless, GitHub OIDC) and the SBOM is attached as a signed attestation.
+# Version tags (v1.2.3) run through release.yml, which calls this workflow (workflow_call) as its
+# image step and then publishes the chart and deploys; so tags are not a trigger here.
 # The Rust ticket server is a legacy reference that is never deployed (D2), so it has no image here.
 on:
-  push: {branches: [main], tags: ["v*"]}
+  push: {branches: [main]}
   pull_request: {}
+  # Called by release.yml on a version tag. The caller must grant packages: write and id-token: write.
+  workflow_call: {}
 # Least privilege for GITHUB_TOKEN; the image job asks for what pushing and signing need.
 permissions:
   contents: read
@@ -90,6 +94,12 @@ jobs:
       # report CVEs whose fixes are already published). Other Dockerfiles ignore the argument.
       - name: Package refresh date
         run: echo "PACKAGE_REFRESH=$(date -u +%Y-%m-%d)" >> "$GITHUB_ENV"
+      # On a v1.2.3 tag the Java jars are built as version 1.2.3 (-Drevision, Dockerfile ARG REVISION);
+      # other builds keep the pom's default.
+      - name: Release version
+        env: {REF_TYPE: "${{ github.ref_type }}", REF_NAME: "${{ github.ref_name }}"}
+        run: |
+          if [ "$REF_TYPE" = tag ]; then echo "REVISION=${REF_NAME#v}" >> "$GITHUB_ENV"; else echo "REVISION=" >> "$GITHUB_ENV"; fi
       # Build once and load it into the local Docker engine. The same image (same digest) is
       # scanned, described by the SBOM, pushed and signed: nothing is rebuilt after the scan.
       # The timeout makes a build stuck on rate-limited downloads fail in minutes.
@@ -101,6 +111,7 @@ jobs:
           build-args: |
             ${{ matrix.build-args }}
             PACKAGE_REFRESH=${{ env.PACKAGE_REFRESH }}
+            REVISION=${{ env.REVISION }}
           build-contexts: ${{ matrix.maven && format('maven-seed={0}', needs.maven-seed.outputs.dir) || '' }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

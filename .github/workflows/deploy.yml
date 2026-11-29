@@ -1,0 +1,71 @@
+name: Deploy
+# Deploys one released version to one environment (T6.7). Called by release.yml, for "staging" and
+# then "production". The job declares the GitHub environment, so
+#   - the environment's secrets and variables below apply to it, and
+#   - the environment's protection rules apply: configure "production" with required reviewers
+#     (Settings > Environments > production > Required reviewers) and the job waits for approval.
+#
+# Per environment (Settings > Environments):
+#   secret   KUBE_CONFIG       base64 of a kubeconfig whose user may install the chart in the
+#                              namespace (deploy rights only; no cluster-admin).
+#   variable KUBE_NAMESPACE    optional, default helpdesk-<environment>.
+# Everything else (database passwords, tokens, OIDC client) comes from the External Secrets Operator
+# in the cluster: this workflow handles no application credential.
+on:
+  workflow_call:
+    inputs:
+      environment: {type: string, required: true, description: "staging or production"}
+      version: {type: string, required: true, description: "1.2.3, without the v"}
+permissions:
+  contents: read
+jobs:
+  deploy:
+    name: deploy (${{ inputs.environment }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment: ${{ inputs.environment }}
+    env:
+      VERSION: ${{ inputs.version }}
+      DEPLOY_ENV: ${{ inputs.environment }}
+      NAMESPACE: ${{ vars.KUBE_NAMESPACE || format('helpdesk-{0}', inputs.environment) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: chart, path: chart}
+      # Refuse to deploy an image that this repository's workflows did not sign.
+      - name: Verify image signatures
+        run: |
+          base="ghcr.io/${GITHUB_REPOSITORY,,}"
+          for image in assistant ticket-mcp-server-java request-log-mcp-server ticket-mcp-server-python ui; do
+            cosign verify "${base}/${image}:${VERSION}" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/(images|release).yml@refs/tags/v${VERSION}$" \
+              > /dev/null
+            echo "signed: ${image}:${VERSION}"
+          done
+      - name: Cluster access
+        env: {KUBE_CONFIG: "${{ secrets.KUBE_CONFIG }}"}
+        run: |
+          [ -n "$KUBE_CONFIG" ] || { echo "::error::secret KUBE_CONFIG is not set in the $DEPLOY_ENV environment"; exit 1; }
+          umask 077
+          printf '%s' "$KUBE_CONFIG" | base64 -d > "$RUNNER_TEMP/kubeconfig"
+          echo "KUBECONFIG=$RUNNER_TEMP/kubeconfig" >> "$GITHUB_ENV"
+      # --atomic rolls the release back to the previous revision if the new pods do not become ready
+      # within the timeout (the Ollama model pull on a fresh volume is the slow part).
+      - name: Helm upgrade
+        run: |
+          helm upgrade --install helpdesk "chart/helpdesk-${VERSION}.tgz" \
+            --namespace "$NAMESPACE" \
+            -f "deploy/helm/helpdesk/values-${DEPLOY_ENV/production/prod}.yaml" \
+            --set "global.imageTag=${VERSION}" \
+            --atomic --wait --timeout 30m
+      - name: Status
+        run: |
+          helm status helpdesk --namespace "$NAMESPACE"
+          kubectl get pods --namespace "$NAMESPACE" -l app.kubernetes.io/instance=helpdesk
+          {
+            echo "### ${DEPLOY_ENV}: helpdesk ${VERSION}"
+            helm history helpdesk --namespace "$NAMESPACE" --max 3 | sed 's/^/    /'
+          } >> "$GITHUB_STEP_SUMMARY"

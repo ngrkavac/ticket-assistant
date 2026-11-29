@@ -78,6 +78,40 @@ expect_failure "CloudNativePG backups without a destination" "backup.destination
   -f "$chart/values-staging.yaml" --set postgres.cloudnativepg.backup.destinationPath=
 expect_failure "restore without a new archive name" "needs backup.serverNameSuffix" \
   -f "$chart/values-staging.yaml" --set postgres.cloudnativepg.recovery.enabled=true
+expect_failure "prod profile without migration credentials" "migrationCredentials must be true" \
+  -f "$chart/values-prod.yaml" --set externalSecrets.migrationCredentials=false
+expect_failure "PodMonitors without a scraper allowed by the NetworkPolicies" "networkPolicy.monitoring.from is required" \
+  -f "$chart/values-prod.yaml" --set 'networkPolicy.monitoring.from=null'
+
+echo "== alerts and metrics"
+# The chart's copy of the alert rules must stay identical to deploy/observability/prometheusrule.yaml.
+if [ -f ../observability/prometheusrule.yaml ]; then
+  diff ../observability/prometheusrule.yaml "$chart/alerts/prometheusrule.yaml" \
+    || { echo "FAIL: $chart/alerts/prometheusrule.yaml differs from deploy/observability/prometheusrule.yaml"; exit 1; }
+  echo "ok: chart alert rules equal deploy/observability/prometheusrule.yaml"
+fi
+rendered=$($HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --kube-version "$K8S_VERSION")
+alerts_in_file=$(grep -c -- '- alert: ' ../observability/prometheusrule.yaml || true)
+alerts_rendered=$(grep -c -- '- alert: ' <<<"$rendered" || true)
+[ "$alerts_in_file" -gt 0 ] && [ "$alerts_in_file" = "$alerts_rendered" ] \
+  || { echo "FAIL: $alerts_rendered of $alerts_in_file alerts rendered"; exit 1; }
+echo "ok: PrometheusRule renders all $alerts_rendered alerts"
+[ "$(grep -c '^kind: PodMonitor' <<<"$rendered")" = 3 ] || { echo "FAIL: expected 3 PodMonitors in prod"; exit 1; }
+echo "ok: 3 PodMonitors (assistant, ticket server, request-log server)"
+# The assistant gets the context size Ollama serves and the KB chunk warning (A21).
+grep -A1 'name: OLLAMA_NUM_CTX' <<<"$rendered" | grep -q '"8192"' \
+  || { echo "FAIL: OLLAMA_NUM_CTX is not 8192"; exit 1; }
+grep -A1 'name: KB_MAX_CHUNKS_WARN' <<<"$rendered" | grep -q '"1000"' \
+  || { echo "FAIL: KB_MAX_CHUNKS_WARN is not 1000"; exit 1; }
+echo "ok: OLLAMA_NUM_CTX and KB_MAX_CHUNKS_WARN reach the assistant"
+# Every variable the servers' ProdConfigGuards require must be in the rendered Deployments.
+for var in OIDC_ISSUER_URI OIDC_AUDIENCE OLLAMA_URL TICKETS_MCP_URL TICKETS_MCP_TOKEN REQUEST_LOG_MCP_URL \
+  REQUEST_LOG_MCP_TOKEN TICKETS_DB_URL TICKETS_DB_USER TICKETS_DB_PASSWORD TICKETS_DB_MIGRATION_USER \
+  TICKETS_DB_MIGRATION_PASSWORD REQUEST_LOG_DB_URL REQUEST_LOG_DB_USER REQUEST_LOG_DB_PASSWORD \
+  REQUEST_LOG_DB_MIGRATION_USER REQUEST_LOG_DB_MIGRATION_PASSWORD MCP_SERVICE_TOKEN; do
+  grep -q "name: $var\$" <<<"$rendered" || { echo "FAIL: $var is not set by the chart (ProdConfigGuard)"; exit 1; }
+done
+echo "ok: the chart sets every variable of the ProdConfigGuards"
 
 echo "== knowledge base"
 # The chart's demo KB must stay identical to the one built into the assistant image.
@@ -102,6 +136,12 @@ $HELM template helpdesk "$chart" -f "$chart/values-staging.yaml" --kube-version 
   --set postgres.cloudnativepg.recovery.enabled=true --set postgres.cloudnativepg.backup.serverNameSuffix=-r1 \
   --set 'postgres.cloudnativepg.recovery.targetTime=2026-12-01 08:15:00+00' \
   | $KUBECONFORM $KC_ARGS
+# CloudNativePG: the owner is the migration user (own Secret), the application is a managed role.
+cnpg=$($HELM template helpdesk "$chart" -f "$chart/values-staging.yaml" --kube-version "$K8S_VERSION")
+for want in "name: helpdesk-tickets-db-owner" "name: helpdesk-request-log-db-owner" "managed:" "name: tickets_app" "name: requestlog_app"; do
+  grep -q -- "$want" <<<"$cnpg" || { echo "FAIL: CloudNativePG render lacks '$want'"; exit 1; }
+done
+echo "ok: CloudNativePG owner Secrets and application roles"
 echo "-- external Ollama"
 $HELM template helpdesk "$chart" -f "$chart/values-prod.yaml" --kube-version "$K8S_VERSION" \
   --set ollama.enabled=false --set ollama.url=http://ollama.ollama:11434 \

@@ -48,10 +48,15 @@ spec:
             - name: TICKETS_DB_URL
               value: {{ include "helpdesk.ticketsDbUrl" $ | quote }}
             {{- with .Values.secrets.ticketsDb }}
+            {{- /* The prod profile needs a migration user (DDL) that differs from the application user (B8). */}}
+            {{- $mig := dict "name" .name "user" .migrationUserKey "password" .migrationPasswordKey }}
+            {{- if eq $.Values.postgres.mode "cloudnativepg" }}
+            {{- $mig = dict "name" (printf "%s-owner" .name) "user" "username" "password" "password" }}
+            {{- end }}
             {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_USER" "secret" .name "key" .userKey) | nindent 12 }}
             {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_PASSWORD" "secret" .name "key" .passwordKey) | nindent 12 }}
-            {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_MIGRATION_USER" "secret" .name "key" .migrationUserKey "optional" true) | nindent 12 }}
-            {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_MIGRATION_PASSWORD" "secret" .name "key" .migrationPasswordKey "optional" true) | nindent 12 }}
+            {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_MIGRATION_USER" "secret" $mig.name "key" $mig.user "optional" true) | nindent 12 }}
+            {{- include "helpdesk.secretEnv" (dict "name" "TICKETS_DB_MIGRATION_PASSWORD" "secret" $mig.name "key" $mig.password "optional" true) | nindent 12 }}
             {{- end }}
             - name: TICKETS_DB_POOL_SIZE
               value: {{ $impl.db.poolSize | quote }}

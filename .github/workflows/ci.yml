@@ -21,6 +21,21 @@ jobs:
         with: {distribution: temurin, java-version: 21, cache: maven}
       - run: ./mvnw -B verify
 
+  # T6.6: the LLM eval's runner (its tests and the question file; the eval itself runs nightly).
+  llm-eval:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: eval}}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with: {version: 0.12.22, enable-cache: true, cache-dependency-glob: "eval/uv.lock"}
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run pytest
+      - run: uv run python run_eval.py --validate
+
   ui:
     runs-on: ubuntu-latest
     defaults: {run: {working-directory: ui}}
