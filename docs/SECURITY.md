@@ -194,6 +194,40 @@ Residual risk and gaps:
   chart does not configure encryption at rest.
 - Question text goes to Ollama inside the cluster; nothing is sent to an outside LLM service.
 
+## Authorization matrix
+
+Checked against `SecurityConfig` and the controllers. Every request needs a valid access token
+(signature, issuer, expiry, audience); without one the answer is 401. A role is a token claim
+(`oidc.rolesClaim`). "Own customers" means the customers in the token claim (`oidc.customersClaim`);
+`*` means all of them.
+
+| Endpoint | Roles | Customer check | Notes |
+|---|---|---|---|
+| `POST /ask` | `helpdesk-agent` | `customer` is required and must be one of the caller's customers (403 otherwise, 400 if it does not exist) | Ticket tools are scoped to that customer in code. `createTicket` is offered to the model only if the caller also has `tickets-write`. |
+| `POST /questions` | `helpdesk-admin` | none (the catalog is global) | Adds a suggested question. |
+| `GET /questions` | `helpdesk-agent` or `helpdesk-admin` | none | Returns the global catalog. |
+| `GET /customers` | `helpdesk-agent` or `helpdesk-admin` | filtered to the caller's customers | |
+| `GET /requests` | `helpdesk-agent` or `helpdesk-admin` | filtered to the caller's customers | Questions only, no answers or error text. |
+| Any other endpoint | `helpdesk-agent` or `helpdesk-admin` | decided by the controller | New endpoints are closed to everyone without a role by default. |
+| Actuator (health, metrics, Prometheus) | no token | not applicable | The assistant serves it on its own management port (9090), which is not published by its Service or the Ingress; on the MCP servers `/actuator/**` is not behind the service token. Probes and Prometheus reach it through the NetworkPolicy. **(unverified on a cluster)** |
+| MCP servers (`/mcp`) | the service token of that server | none: they do not know the end user | See the residual risk under threat 1. |
+
+## Data inventory
+
+| Data | Where | Contains | Retention | Who can read it |
+|---|---|---|---|---|
+| Tickets and customers | Tickets DB (`ticket`, `customer`) | customer id, subject, status, priority, `created_at`; `created_by` is always NULL | none (kept until deleted by an operator) | Users through `/ask`, for their own customers only; the ticket service account; DB admins |
+| Request log | Request-log DB (`request_log`) | question, answer, status, error type, duration, customer, user subject (JWT `sub`, stored as is), tool calls (tool, customer, outcome, result id) | `requestLogServer.retention`: 90 days in prod, 14 in staging; daily purge | Users through `/requests` (questions only, own customers); the request-log service account; DB admins |
+| Question catalog | Request-log DB (`question_catalog`) | suggested question texts | none | Every signed-in user (`GET /questions`); admins add entries |
+| Database backups | Object store (CloudNativePG) or the managed service's backups | everything in both databases | set by the backup policy (see [DB_RESTORE.md](DB_RESTORE.md)) | Whoever can read the bucket or backup service |
+| Application logs | Cluster log pipeline | structured JSON logs; the user id appears as a hash; questions, answers and tool arguments are not logged | set by the log pipeline | Whoever can read the logs **(unverified)** |
+| Traces and metrics | OTLP collector and Prometheus | timings and counts, no question text | set by the observability stack | Whoever can read those systems **(unverified)** |
+| Secrets | Secret store through External Secrets | service tokens, DB passwords (application and migration users), OIDC client secret | rotated per [RUNBOOK.md](RUNBOOK.md) | the pods that mount them; the people who administer the store |
+| Eval and load-test accounts | OIDC provider and the staging databases | test users, test questions and their log rows | the request-log retention above | Same as normal users; disable the accounts when unused |
+
+Question text goes to Ollama inside the cluster only. Encryption at rest is not configured by the
+chart.
+
 ## What is untested or unverified
 
 | Area | State |
