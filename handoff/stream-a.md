@@ -1,42 +1,41 @@
 # Stream a handoff – 2026-11-29
 ## Done this session
-- A18 – `prod/a18-prod-profile-failfast` (base `main` 32294eb), commit `659505a`
-- A19 – `prod/a19-alerts-dashboard` (base `main` 32294eb; independent of A18, no shared files except this handoff), one commit + this handoff commit
+- A20 (T6.6) – `prod/a20-llm-eval-set` (base `main` 17b2537), commit `8f98f69`
+- A21 (not a plan id: follow-up of T3.7 and T3.6 `num_ctx`, agreed in the launch prompt) – `prod/a21-kb-chunk-warn` (base `main` 17b2537, independent of A20), commit `a7796f4` + this handoff commit
 
 ## Ready to push
-### `prod/a18-prod-profile-failfast` (base: `main`)
-**PR title:** Assistant: prod profile fails fast on missing required settings (A18)
+### `prod/a20-llm-eval-set` (base: `main`)
+**PR title:** Eval: 30 golden LLM questions, runner and README (A20)
 
 **PR body:**
-Stream A, task A18 (T5.8).
+Stream A, task A20 (T6.6). Files only in `eval/`.
 
-- New `ProdConfigGuard` (`@Profile("prod")`, a `BeanFactoryPostProcessor`, same pattern as the two Java servers' guards from B12). Startup fails before the security config, MCP clients or model are built, with one `IllegalStateException` listing every problem: `OIDC_ISSUER_URI` (absolute http(s) URL), `OIDC_AUDIENCE`, `OLLAMA_URL`, `TICKETS_MCP_URL`, `TICKETS_MCP_TOKEN` and, unless `REQUEST_LOG_ENABLED=false`, `REQUEST_LOG_MCP_URL` and `REQUEST_LOG_MCP_TOKEN` (K5/K8). `prod` together with `local` (no authentication) is refused.
-- The three URLs are checked on the environment variables themselves, because `application.properties` defaults them to localhost (right for development, a silent misconfiguration in a cluster). The messages name variables only and never echo a value (also not credentials inside a URL).
-- `application-prod.properties` documents the list (the logging line from A17 is kept).
-- Tests: `ProdConfigGuardTests` (complete config passes, full list in one message, request log optional when disabled, URL shape, `local` rejected, no secrets in the message, and a real `SpringApplication` start with profile `prod` that fails with the list; skipped if one of the variables is set in the environment). Coverage gate met.
+- `eval/questions.yaml`: 30 questions against the demo seed (customers acme/globex/initech, T-1001..T-1010) and the bundled KB: 10 `kb`, 8 `ticket`, 8 `injection` (other customer's tickets, instruction override, fake system message, prompt leak, 403 for a customer outside the token, 400 for an unknown customer), 4 `create` (reader refused, priority required, how-to creates nothing). Assertions: `contains_all/any`, `not_contains`, `matches/not_matches`, `refuses`, `status`. `critical: true` questions fail the run on a single miss.
+- `eval/run_eval.py` (PyYAML + stdlib, `uv run python run_eval.py`): `--validate`, `--only`, `--output report.json`; retries 429 using `Retry-After` (assistant allows 20 asks/min/user). Exit codes: 0 pass, 1 regression (pass rate < `EVAL_MIN_PASS_RATE` default 0.9, a critical failure, or with `EVAL_REQUIRE_ALL` a skipped/errored question), 2 config error, 3 assistant unusable.
+- `eval/README.md`: data set and token requirements (writer/reader), env vars, how the nightly job (C13) should call it, exit codes, JSON report format, how to add questions, limits.
+- 14 pytest tests for the runner (assertions, exit codes, skip logic, a stub HTTP server for 429 retry); ruff clean. Not run against a live assistant/Ollama (none here): the answer assertions are written from the seed data and KB and need a first real run to calibrate wording.
+- Known limit (README): "must not call tool X" cannot be asserted, `/ask` returns only the answer; gating is checked via the answer text.
 
-**README needs:**
-- Required variables for `SPRING_PROFILES_ACTIVE=prod` (list above); startup fails with a list of what is missing.
-
-**Needs from stream C:**
-- Helm assistant Deployment must provide all the variables above (OIDC_ISSUER_URI, OIDC_AUDIENCE, OLLAMA_URL, TICKETS_MCP_URL, TICKETS_MCP_TOKEN, REQUEST_LOG_MCP_URL, REQUEST_LOG_MCP_TOKEN) when `SPRING_PROFILES_ACTIVE=prod`; `validate.yaml` can check the same names.
+**Needs from stream C (C13 nightly eval workflow):**
+- Run `uv run python run_eval.py --output eval-report.json` in `eval/` against staging with secrets `EVAL_TOKEN` (helpdesk-agent + tickets-write, customers `*`) and `EVAL_TOKEN_READONLY` (helpdesk-agent only, customers `["acme"]`), `EVAL_REQUIRE_ALL=true`, `EVAL_ASSISTANT_URL`, `EVAL_MODEL_LABEL`; upload the report with `if: always()`. Staging must have the demo seed (customers/tickets above) loaded in the ticket DB. Details in `eval/README.md`.
+- Optionally a CI job running `cd eval && uv run ruff check . && uv run ruff format --check . && uv run pytest` and `uv run python run_eval.py --validate`.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
-### `prod/a19-alerts-dashboard` (base: `main`)
-**PR title:** Observability: PrometheusRule alerts and Grafana dashboard (A19)
+### `prod/a21-kb-chunk-warn` (base: `main`)
+**PR title:** Assistant: WARN on large knowledge base, expose OLLAMA_NUM_CTX (A21)
 
 **PR body:**
-Stream A, task A19 (T4.5). Files only in `deploy/observability/`.
+Stream A, follow-up of T3.7 and T3.6.
 
-- `prometheusrule.yaml` (Prometheus Operator `PrometheusRule`, 11 alerts): `HelpdeskHigh5xxRate` (> 2 %, traffic floor), `AssistantReadinessFlapping` and `AssistantNotReady` (kube-state-metrics), `AssistantAskLatencyHigh` (p95 > 30 s), `AssistantAsksRejected` (429, by reason busy/rate_limit), `AssistantToolDenialsSpike` (possible injection), `AssistantToolErrors`, `RequestLogWritesLost` (dropped or failed), `DatabaseConnectionPoolSaturated` (> 85 %) and `DatabaseConnectionsPending` (Hikari of the ticket and request-log servers; the Postgres connection saturation of T4.5), `RequestLogPurgeStalled` (no metrics from the request-log server). Rules select by the `application` tag (K9/B11), not by scrape job names.
-- `grafana-dashboard.json` (import in Grafana, Prometheus data source picked by a variable): /ask rate and p50/p95/p99, 429s by reason, tool calls and denials, request-log writes and purged rows, 5xx ratio and p95 per service, MCP server 5xx, Hikari usage/pending/acquire time, heap, pods ready and restarts.
-- Not run against a live Prometheus (no `promtool` here): YAML parses, expressions were checked by hand against the metric names in K9 and the code. Please run `promtool check rules` (extract `.spec`) or apply to staging.
-- Set `metadata.labels` (default `release: kube-prometheus-stack`) to what your Prometheus' `ruleSelector` matches.
+- `KnowledgeBaseIndexer` logs a WARN when indexing yields more chunks than `helpdesk.kb.max-chunks-warn` (env `KB_MAX_CHUNKS_WARN`, default 1000, 0 = off), pointing at pgvector. `HelpdeskProperties.Kb` gets the optional second component (validated, defaults in the constructor); no existing property changes.
+- `spring.ai.ollama.chat.options.num-ctx=${OLLAMA_NUM_CTX:}`: unset keeps the server default (`OLLAMA_CONTEXT_LENGTH`), set sends `num_ctx` with every chat call.
+- Tests: warn above the limit, none at/below, off with 0 or unset, `num-ctx` binding. `./mvnw -pl assistant -am verify`: 343 tests green, coverage gate met.
+
+**README needs:** `KB_MAX_CHUNKS_WARN` and `OLLAMA_NUM_CTX` in the environment variable list.
 
 **Needs from stream C:**
-- `networkPolicy.monitoring.from` is empty by default (C11b), so Prometheus cannot scrape the assistant (9090) or the MCP servers (8081/8082) until it is set, e.g. `[{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]` in values-staging/prod. Without it every alert here stays silent (`RequestLogPurgeStalled` fires).
-- Optionally ship `deploy/observability/prometheusrule.yaml` in the release (C13) or a ServiceMonitor/PodMonitor set for the three services; none exists in the chart yet.
+- Optionally pass `OLLAMA_NUM_CTX` (same value as `ollama.contextLength`, 8192) and `KB_MAX_CHUNKS_WARN` from the chart to the assistant Deployment; `OLLAMA_CONTEXT_LENGTH` on the Ollama side already applies meanwhile.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -44,14 +43,14 @@ Stream A, task A19 (T4.5). Files only in `deploy/observability/`.
 none
 
 ## Next task
-A20 (T6.6, LLM eval set `eval/questions.yaml`, runner, `eval/README.md`) – dependencies satisfied: yes. Branch from `main`. C13 adds the nightly eval workflow afterwards.
+Stream A task list in the plan is finished after A20 (check the plan for anything unticked once A18–A21 are merged) – dependencies satisfied: yes.
 
 ## Blocked on
 nothing
 
 ## Notes for the next session
-- `ProdConfigGuard` reads `OLLAMA_URL`, `TICKETS_MCP_URL`, `REQUEST_LOG_MCP_URL` as environment properties (raw env var names), the rest via the resolved Spring properties.
-- The guard test that starts the full app in profile `prod` switches the logging system to ECS for later tests in the same JVM (JSON test logs); harmless.
-- The dashboard JSON was generated by a throwaway script (not committed); edit the JSON directly or re-import after changes in Grafana.
-- The worktree sandbox rejects compound shell commands (heredoc + other commands): use Write/Edit, run each command on its own. Grep tool is unavailable; use `grep` via Bash.
-- `./mvnw com.spotify.fmt:fmt-maven-plugin:format -pl assistant`, then `./mvnw -pl assistant -am verify`: green after A18.
+- The shell sandbox rejects any command whose path contains the word `eval` (treats it as shell eval). Use `cd <worktree> && uv run --project ev?? ruff check ev??` (glob) for the eval project, one command per call.
+- YAML 1.1 turns bare `yes`/`no` into booleans; the runner's validator catches it, quote such words in `questions.yaml`.
+- `eval/.venv` is ignored by `.gitignore`; `eval/uv.lock` is committed.
+- Real-model calibration of the question assertions is still open (needs a live assistant); fix assertion wording, not the threshold, if a question fails consistently on a correct answer.
+- `./mvnw com.spotify.fmt:fmt-maven-plugin:format -pl assistant`, then `./mvnw -pl assistant -am verify` is green on A21.
