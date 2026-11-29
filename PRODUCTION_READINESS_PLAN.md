@@ -312,8 +312,8 @@ Legend: ⛓ = depends on another stream's task being merged. **[L]** = large tas
 - [x] **C11b** **[L]** (T5.4–T5.7) Security contexts, ServiceAccounts, NetworkPolicies, Ingress with TLS and security headers, External Secrets.
 - [x] **C11c** **[L]** (T3.6, T3.7, T2.7) Ollama StatefulSet with a GPU node pool, model-pull Job and PVC; KB ConfigMap with a checksum roll; Postgres via CloudNativePG or a managed service, with backups.
 - [x] **C12** (T6.5) E2E smoke job: compose, a tiny Ollama model and a Keycloak test user. ⛓ A7, B7, C7.
-- [ ] **C13** (T6.7) Release workflow (tags → images → chart; staging automatic, prod with manual approval) and the nightly eval workflow for A20.
-- [ ] **C14** (T7.1, T7.2) `docs/RUNBOOK.md` and `docs/SECURITY.md`.
+- [x] **C13** (T6.7) Release workflow (tags → images → chart; staging automatic, prod with manual approval) and the nightly eval workflow for A20.
+- [x] **C14** (T7.1, T7.2) `docs/RUNBOOK.md` and `docs/SECURITY.md`.
 - [ ] **C15** (T7.3) Final README and `HOW_IT_WORKS.md` update, folding in the "README needs" notes from stream A and B PRs. This is the last task overall.
 
 ### Sync points
