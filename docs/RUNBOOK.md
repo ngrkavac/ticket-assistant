@@ -53,7 +53,8 @@ base are available. A "not ready" assistant therefore usually means one of those
 
 ### Release
 
-1. Merge to `main`; CI is green. The release is the tag on a commit that is on `main`:
+1. Merge to `main`; CI is green. Move the **Unreleased** entries of [CHANGELOG.md](../CHANGELOG.md)
+   under the new version and date in a commit on `main`. The release is the tag on a commit that is on `main`:
    ```sh
    git tag v1.4.0 && git push origin v1.4.0
    ```
