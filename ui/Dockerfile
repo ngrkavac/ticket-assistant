@@ -31,6 +31,7 @@ RUN set -eu; \
 USER 101
 # Rendered by the image's entrypoint (envsubst) into /etc/nginx/conf.d/default.conf at startup.
 COPY nginx.conf.template /etc/nginx/templates/default.conf.template
+COPY security-headers.conf /etc/nginx/snippets/security-headers.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 ENV ASSISTANT_URL=http://assistant:8080
 # Substitute only these variables, so nginx's own $uri, $host, ... stay untouched.

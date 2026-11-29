@@ -3,7 +3,8 @@
 #   helm upgrade --install helpdesk deploy/helm/helpdesk -n helpdesk \
 #     -f deploy/helm/helpdesk/values-prod.yaml --set global.imageTag=<release version>
 # Host names and URLs below are placeholders: replace them with the real production ones.
-# Secrets are not set here; the Secrets named in values.yaml ("secrets") must exist (C11b).
+# Secrets are not set here: ExternalSecrets create the Secrets named in values.yaml ("secrets")
+# from the secret store (externalSecrets below).
 # Replica counts and resources are starting points: tune them after the load test (T6.4, B13).
 
 global:
@@ -44,6 +45,23 @@ requestLogServer:
   retention: P90D
   db:
     url: jdbc:postgresql://request-log-db.helpdesk.svc.cluster.local:5432/requestlog
+
+ingress:
+  tls:
+    clusterIssuer: letsencrypt-prod
+
+networkPolicy:
+  # Where the databases run (C11c replaces these with the in-chart or operator-managed Postgres).
+  postgres:
+    tickets:
+      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: tickets-db}}}]
+    requestLog:
+      to: [{podSelector: {matchLabels: {app.kubernetes.io/name: request-log-db}}}]
+
+externalSecrets:
+  storeRef:
+    name: helpdesk-secret-store
+  remotePrefix: helpdesk/prod
 
 ui:
   replicas: 2

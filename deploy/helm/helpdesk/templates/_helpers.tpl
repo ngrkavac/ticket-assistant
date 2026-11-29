@@ -114,10 +114,11 @@ imagePullSecrets:
   {{- toYaml . | nindent 2 }}
 {{- end }}
 terminationGracePeriodSeconds: {{ .values.terminationGracePeriodSeconds }}
-{{- with .values.podSecurityContext }}
+# T5.4: one ServiceAccount per component, with no API token mounted (no pod calls the API server).
+serviceAccountName: {{ include "helpdesk.componentName" . }}
+automountServiceAccountToken: false
 securityContext:
-  {{- toYaml . | nindent 2 }}
-{{- end }}
+  {{- include "helpdesk.podSecurityContext" . | nindent 2 }}
 {{- with .values.nodeSelector }}
 nodeSelector:
   {{- toYaml . | nindent 2 }}
@@ -142,9 +143,50 @@ topologySpreadConstraints:
 {{- end -}}
 
 {{/*
+Pod and container security contexts (T5.4): global.podSecurityContext / global.securityContext
+(non-root, RuntimeDefault seccomp, no privilege escalation, read-only root filesystem, no
+capabilities) with the component's own podSecurityContext / securityContext merged over them.
+Call with (dict "root" $ "component" "assistant" "values" .Values.assistant).
+*/}}
+{{- define "helpdesk.podSecurityContext" -}}
+{{- toYaml (mergeOverwrite (deepCopy .root.Values.global.podSecurityContext) (deepCopy (.values.podSecurityContext | default dict))) -}}
+{{- end -}}
+
+{{- define "helpdesk.securityContext" -}}
+{{- toYaml (mergeOverwrite (deepCopy .root.Values.global.securityContext) (deepCopy (.values.securityContext | default dict))) -}}
+{{- end -}}
+
+{{/*
+Ingress rule that lets the monitoring system scrape the given ports (networkPolicy.monitoring.from).
+Renders nothing when that list is empty. Call with (dict "np" .Values.networkPolicy "ports" (list 9090)).
+*/}}
+{{- define "helpdesk.monitoringIngress" -}}
+{{- if .np.monitoring.from -}}
+- from:
+    {{- toYaml .np.monitoring.from | nindent 4 }}
+  ports:
+    {{- range .ports }}
+    - {protocol: TCP, port: {{ . }}}
+    {{- end }}
+{{- end -}}
+{{- end -}}
+
+{{/* ServiceAccount of one component. Call with (dict "root" $ "component" "assistant"). */}}
+{{- define "helpdesk.serviceAccount" -}}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "helpdesk.componentName" . }}
+  labels:
+    {{- include "helpdesk.labels" . | nindent 4 }}
+automountServiceAccountToken: false
+{{- end -}}
+
+{{/*
 Writable /tmp for every container. It is a plain emptyDir, which Kubernetes does not mount noexec:
 onnxruntime (assistant) unpacks and maps a native library there, which fails on a noexec /tmp.
-It also keeps /tmp working once C11b sets readOnlyRootFilesystem.
+It also keeps /tmp writable with readOnlyRootFilesystem (T5.4).
 */}}
 {{- define "helpdesk.tmpVolume" -}}
 - name: tmp

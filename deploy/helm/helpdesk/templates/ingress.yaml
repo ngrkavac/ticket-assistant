@@ -1,0 +1,49 @@
+{{- /*
+Ingress for the public host (T5.6): all browser traffic goes to oauth2-proxy, which signs the user
+in and proxies to the UI. TLS is terminated here; cert-manager issues the certificate when
+ingress.tls.clusterIssuer is set. HSTS and the other security headers come from the UI's nginx
+(ui/security-headers.conf); ingress-nginx adds HSTS to TLS hosts by default as well.
+*/ -}}
+{{- if .Values.ingress.enabled }}
+{{- $ctx := dict "root" $ "component" "oauth2-proxy" -}}
+{{- $host := required "publicHost is required" .Values.publicHost -}}
+{{- $tls := .Values.ingress.tls -}}
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "helpdesk.fullname" $ }}
+  labels:
+    {{- include "helpdesk.labels" (dict "root" $ "component" "ingress") | nindent 4 }}
+  annotations:
+    {{- with $tls.clusterIssuer }}
+    cert-manager.io/cluster-issuer: {{ . | quote }}
+    {{- end }}
+    {{- if eq .Values.ingress.className "nginx" }}
+    # K2 timeout chain: Ingress >= oauth2-proxy upstream timeout >= nginx proxy_read_timeout (180s).
+    # An /ask answer can take minutes. Checked in templates/validate.yaml.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: {{ .Values.ingress.proxyTimeoutSeconds | quote }}
+    nginx.ingress.kubernetes.io/proxy-send-timeout: {{ .Values.ingress.proxyTimeoutSeconds | quote }}
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/force-ssl-redirect: "true"
+    # Questions are short; the UI's nginx allows 64k as well.
+    nginx.ingress.kubernetes.io/proxy-body-size: 64k
+    {{- end }}
+    {{- with .Values.ingress.annotations }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: {{ $tls.secretName | default (printf "%s-tls" (include "helpdesk.fullname" $)) }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "helpdesk.componentName" $ctx }}
+                port: {name: http}
+{{- end }}

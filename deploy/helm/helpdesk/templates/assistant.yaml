@@ -27,10 +27,8 @@ spec:
         - name: assistant
           image: {{ include "helpdesk.image" (dict "root" $ "image" $v.image) }}
           imagePullPolicy: {{ .Values.global.imagePullPolicy }}
-          {{- with $v.securityContext }}
           securityContext:
-            {{- toYaml . | nindent 12 }}
-          {{- end }}
+            {{- include "helpdesk.securityContext" $ctx | nindent 12 }}
           ports:
             - {name: http, containerPort: 8080}
             - {name: management, containerPort: {{ $v.managementPort }}}

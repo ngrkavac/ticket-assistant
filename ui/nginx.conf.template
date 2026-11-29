@@ -13,11 +13,22 @@ server {
     server_tokens off;
     root /usr/share/nginx/html;
 
+    # Security headers (CSP, nosniff, HSTS, ...). Locations that set their own add_header repeat the include.
+    include /etc/nginx/snippets/security-headers.conf;
+
     # API calls go to the assistant, which validates the token (401 without one).
     location ~ ^/(ask|requests|customers|questions)$ {
         proxy_pass ${ASSISTANT_URL};
         # Always overwritten: never pass on an Authorization header sent by the browser.
         # An empty value makes nginx drop the header.
+        # The security headers come from the server level: hide any the assistant sets itself, so
+        # each header has one value.
+        proxy_hide_header Content-Security-Policy;
+        proxy_hide_header X-Content-Type-Options;
+        proxy_hide_header X-Frame-Options;
+        proxy_hide_header Referrer-Policy;
+        proxy_hide_header Permissions-Policy;
+        proxy_hide_header Strict-Transport-Security;
         proxy_set_header Authorization $assistant_authorization;
         proxy_set_header X-Forwarded-Access-Token "";
         proxy_set_header X-Forwarded-User "";
@@ -43,11 +54,13 @@ server {
 
     # Hashed build assets can be cached forever; index.html must always be revalidated.
     location /assets/ {
+        include /etc/nginx/snippets/security-headers.conf;
         add_header Cache-Control "public, max-age=31536000, immutable";
         try_files $uri =404;
     }
 
     location / {
+        include /etc/nginx/snippets/security-headers.conf;
         add_header Cache-Control "no-cache";
         try_files $uri /index.html;
     }
