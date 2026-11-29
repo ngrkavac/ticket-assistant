@@ -1,45 +1,50 @@
-# Stream a handoff – 2026-11-27
+# Stream a handoff – 2026-11-29
 ## Done this session
-- A11 – `prod/a11-rate-limit` (base `main` e2a22b6), commit `ad596f4`
-- A12 – `prod/a12-authz-matrix` (base `prod/a11-rate-limit`), commit `1937319` (+ this handoff commit)
+- A13 – `prod/a13-health-indicators` (base `main` cb4e4b8), commit `44a309e`
+- A17 – `prod/a17-observability` (base `prod/a13-health-indicators`), one commit + this handoff commit
 
 ## Ready to push
-### `prod/a11-rate-limit` (base: `main`)
-**PR title:** Assistant: per-user rate limit on /ask with Bucket4j (A11)
+### `prod/a13-health-indicators` (base: `main`)
+**PR title:** Assistant: health indicators ticketsMcp, requestLogMcp, ollama and readiness group (A13)
 
 **PR body:**
-Stream A, task A11 (T1.8).
+Stream A, task A13 (T3.3).
 
-- New `AskRateLimiter`: each user (JWT `sub`) may ask `helpdesk.rate-limit.asks-per-minute` questions per minute (env `RATE_LIMIT_ASKS_PER_MINUTE`, K8; default 20; `0` turns the limit off). Bucket4j greedy refill, so a user can ask a burst of 20 and then one every 3 s.
-- Further asks get **429** with `Retry-After` = seconds until the next ask is allowed (rounded up), and the detail "You have asked too many questions in a short time. Please wait a moment." (different from the "assistant is busy" 429 of the global semaphore). Rejections are counted in `helpdesk_ask_rejected_total{reason="rate_limit"}` (K9).
-- Checked in `AssistantController` after body validation and before the customer checks: an ask denied for its customer (403) also counts, so the limit also slows down probing. Invalid bodies (400) and requests without a valid token (401/403 by role) do not count.
-- Buckets are in memory per pod (accepted by T1.8): with N replicas a user gets up to N × the limit. They live in a Caffeine cache (expire after 1 min idle, when they are full anyway; at most 100 000 users).
-- Config: new `HelpdeskProperties.RateLimit` record (`helpdesk.rate-limit.asks-per-minute`, 0–100 000).
-- Dependency: `com.bucket4j:bucket4j_jdk17-core:8.22.0` in `assistant/pom.xml` (not in the Spring Boot BOM; the root pom is stream C's, so the version is in the module pom).
-- Tests: `AskRateLimiterTests` (fake clock: limit, Retry-After, per-user buckets, idle reset, 0 = off, metric), `RateLimitPropertiesTests` (env binding and default), new `AssistantControllerTests` cases (429 + Retry-After + no downstream call, 403 asks count, 400 asks do not). 217 tests, coverage gate met.
+- New `HealthConfig` with three `HealthIndicator`s: `ticketsMcp` and `requestLogMcp` (`McpSyncClient.ping()`, repeated once if the server lost the MCP session, via `McpClientSupervisor`) and `ollama` (`GET <spring.ai.ollama.base-url>/api/tags`; up only if the configured chat model is listed, `llama3.1` matches `llama3.1:latest`).
+- `CachedHealthIndicator` wraps each probe: 2 s timeout, result (also a failure) cached 10 s, so frequent probes cause at most one call per 10 s and a hanging server cannot hang `/actuator/health`. Only the exception class is reported, not its message.
+- Readiness group = `readinessState, knowledgeBase, ticketsMcp, ollama`. The request log is deliberately not in readiness (logging is best effort); `requestLogMcp` is in `/actuator/health` for alerting (status UNKNOWN when `REQUEST_LOG_ENABLED=false`). Details stay hidden (`show-details=never`).
+- With lazy MCP init (A15) the first ping opens the session, so readiness turns UP as soon as the ticket server is reachable, without a user request.
+- Tests: `CachedHealthIndicatorTests`, `HealthConfigTests` (in-process MCP server: up, down, wrong token, restart-free recovery; fake Ollama: model present/missing/HTTP 500/garbage/no server; bean wiring from properties), `ActuatorSecurityTests` (readiness 503 without the dependencies, liveness 200). 322 tests, coverage gate met.
 
 **README needs:**
-- `RATE_LIMIT_ASKS_PER_MINUTE` (default 20, 0 = off): per-user limit on `/ask`, per pod. Over the limit: 429 with `Retry-After`.
+- Readiness (`/actuator/health/readiness` on the management port) needs the ticket MCP server and Ollama with the model pulled; the request-log server is only in `/actuator/health` (component `requestLogMcp`).
 
 **Needs from stream C:**
-- Compose/Helm (optional): pass `RATE_LIMIT_ASKS_PER_MINUTE` to the assistant if a non-default is wanted. The E2E smoke and k6 (B13) should stay under 20 asks per user per minute, or set it higher (B13 load test from one user will hit it: use several users or raise the limit for the run).
-- UI: a 429 from `/ask` now has two causes (busy or per-user limit); the `detail` text is user-readable and can be shown as is.
+- Helm/compose: the assistant's readiness probe now depends on Ollama having the model (T3.6 pre-pull Job) and on the ticket server being up. Use a generous `startupProbe`/`initialDelay`; liveness is unchanged.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
-### `prod/a12-authz-matrix` (base: `prod/a11-rate-limit`)
-**Branched from `prod/a11-rate-limit` (A11), merge after it.** The matrix test mocks A11's `AskRateLimiter`, which only exists on that branch. Once A11 is merged, GitHub retargets this PR to `main`.
+### `prod/a17-observability` (base: `prod/a13-health-indicators`)
+**Branched from `prod/a13-health-indicators` (A13), merge after it** (both edit `application.properties`; after A13 is merged GitHub retargets this PR to `main`).
 
-**PR title:** Assistant: auth/authz test matrix and cross-customer integration test (A12)
+**PR title:** Assistant: JSON logs in prod, OpenTelemetry tracing and business metrics (A17)
 
 **PR body:**
-Stream A, task A12 (T1.9). Tests only, no production code change. Based on the A11 PR (`prod/a11-rate-limit`), merge after it.
+Stream A, task A17 (T4.1, T4.2, T4.4).
 
-- `AuthorizationMatrixTests` (`@WebMvcTest` of all four controllers with the real `SecurityConfig`): every endpoint (`POST /ask` for acme/globex, `GET /customers`, `GET /requests` for acme/globex/all, `GET /questions`, `POST /questions`) × every kind of user (no token, rejected token, no role, `tickets-write` only, acme agent, acme writer, globex agent, admin without agent role, admin) as a readable status table (72 cases). Requests carry real `Authorization: Bearer` headers; only the `JwtDecoder` is mocked, so the K1 claim mapping (`HelpdeskJwtConverter`) runs as in production (the `jwt()` post-processor would skip it). Every denied case is checked to reach neither the model, the ticket server nor the request log. Also: `/customers` only lists the token's customers, customer ids are case-insensitive, and a customer outside the token is 403 whether or not it exists (also `*`).
-- `CrossCustomerIntegrationTests` (`@SpringBootTest`): a fake model makes scripted tool calls through Spring AI's real `ToolCallingManager`, with in-memory ticket tools in place of the MCP server. Covers: the model asking for another customer's ticket is refused before the ticket server, audited (K4 `toolCalls` sent to the request log: `denied`) and counted (`helpdesk_tool_denied_total`); a call without customer is scoped to the request's customer; `" ACME "` is normalized; mixed calls in one turn (only the other customer's are refused, also `*`); an admin is still scoped to the request's customer; `createTicket` is offered only to writers and still scoped; 12 concurrent asks for acme and globex each keep their own customer. Checked that 4 of these tests fail when the customer check in `CustomerScopedToolCallback` is removed.
-- A guard test fails when an endpoint is added without adding it to the matrix.
-- `TestUsers.user(subject, …)` overload for users with distinct subjects.
-- 308 tests, coverage gate met.
+- **Logs (T4.1):** new `application-prod.properties` with `logging.structured.format.console=ecs` (JSON, one object per line; MDC fields `requestId`, `traceId`, `spanId` and, during an ask, `customer` and `sub` = first 12 hex chars of the SHA-256 of the JWT subject). No question or answer text is logged. A18 extends this file with the fail-fast checks.
+- **Tracing (T4.2):** `micrometer-tracing-bridge-otel` and `opentelemetry-exporter-otlp` (versions from the Boot BOM). `management.tracing.sampling.probability=${TRACING_SAMPLING_PROBABILITY:0.1}`. `OtlpTracingConfig` (same as stream B's servers): OTLP export only when `OTEL_EXPORTER_OTLP_ENDPOINT` (collector base URL) is set. Incoming `traceparent` is continued; Spring AI chat/tool observations become spans.
+- **traceparent to the MCP servers:** the MCP client does not send it, so `McpTracePropagation` wraps the service-token customizer (the MCP auto-configuration takes one customizer) and injects the current span's `traceparent`. Test against a real MCP transport: `initialize` and `tools/list`/`tools/call` made on the request thread carry the trace; the `initialized` notification and the GET event stream are sent from SDK threads and carry none (they are session setup, not part of a tool call).
+- **Metrics (T4.4, K9):** `helpdesk_ask_seconds{outcome=ok|error}` (timer with histogram buckets; only asks that reached the model), `helpdesk_tool_calls_total{tool,outcome=success|error|denied}` (new), `helpdesk_ask_rejected_total{reason=busy}` for the concurrency limit (next to A11's `reason=rate_limit`), `helpdesk_tool_denied_total{tool}` (existing). `http_server_requests_seconds` has histogram buckets; every series gets `application=assistant`. Spring AI's `gen_ai_client_*` metrics come from its default observations (no switch needed).
+- Tests: `AssistantServiceTests` (timer by outcome, busy counter, MDC set only during the ask and hashed), `CustomerScopedToolCallbackTests` (calls by outcome), `McpTracePropagationTests`, `OtlpTracingConfigTests`. 333 tests, coverage gate met.
+
+**README needs:**
+- `TRACING_SAMPLING_PROBABILITY` (default 0.1) and `OTEL_EXPORTER_OTLP_ENDPOINT` (blank = no export) for the assistant; `SPRING_PROFILES_ACTIVE=prod` gives JSON logs.
+- Metric list above (K9) for the alerts.
+
+**Needs from stream C:**
+- Helm: set `SPRING_PROFILES_ACTIVE=prod`, `OTEL_EXPORTER_OTLP_ENDPOINT`, `TRACING_SAMPLING_PROBABILITY` on the assistant (K8). Nothing else.
+- B13/k6: asks rejected as busy are now visible as `helpdesk_ask_rejected_total{reason="busy"}`.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)
 
@@ -47,15 +52,17 @@ Stream A, task A12 (T1.9). Tests only, no production code change. Based on the A
 none
 
 ## Next task
-A13 (T3.3, health indicators `ticketsMcp`, `requestLogMcp`, `ollama`; readiness group) – dependencies satisfied: yes (A15 is merged). Then A17, A18.
+A18 (T5.8, `application-prod.properties` fail-fast validation) – dependencies satisfied: yes. Branch from `prod/a17-observability` (it created `application-prod.properties`) unless A17 is merged by then. Then A19 (needs B11, merged), A20.
 
 ## Blocked on
 nothing
 
 ## Notes for the next session
-- A11 added a component to `HelpdeskProperties` (`rateLimit`, last). Tests constructing it pass one more `null`. If A11 is not merged yet when a task touches `HelpdeskProperties`, `AssistantController` or `application.properties`, branch from `prod/a12-authz-matrix` (it contains A11).
-- `AssistantController` now needs an `AskRateLimiter`: `@WebMvcTest`s of it must `@MockitoBean AskRateLimiter`. `@SpringBootTest`s that ask more than 20 times per subject a minute must raise `helpdesk.rate-limit.asks-per-minute` (all `TestUsers` users share subject `user-1`; use the new `TestUsers.user(subject, …)`).
-- K9: A11 registers `helpdesk_ask_rejected_total{reason="rate_limit"}`. A17 should add the other reasons to the same counter name (`AskRateLimiter.REJECTED_METRIC`).
-- A fake model that really runs tools: `CrossCustomerIntegrationTests.ScriptedModel` (overrides `getDefaultOptions()` with `ToolCallingChatOptions`, otherwise ChatClient does not pass tool callbacks/context to the model) plus a `@Primary ToolCallbackProvider` in place of the MCP tools.
-- The worktree sandbox rejects multi-step `python3 - <<EOF` scripts that write several files and `sed -i` chained with heredocs; use the Edit tool or single-purpose commands.
-- `./mvnw com.spotify.fmt:fmt-maven-plugin:format -pl assistant`, then `./mvnw -pl assistant -am verify`: 308 tests, green.
+- `assistant/src/main/resources/application-prod.properties` now exists (A17, only the ECS logging line). A18 must add to it, not replace it. If A17 is unmerged, branch A18 from `prod/a17-observability`.
+- `AssistantService` constructor now takes a `MeterRegistry` (last parameter). `HelpdeskProperties` still has 11 components (A11 added `rateLimit`).
+- `CustomerScopedToolCallback.record` counts `helpdesk_tool_calls_total` on every outcome, including denied (which also counts `helpdesk_tool_denied_total`).
+- Health: `HealthConfig` beans are named `ticketsMcp`, `requestLogMcp`, `ollama`; `ActuatorSecurityTests` contexts have none of them up, so a test that expects readiness UP must provide fakes.
+- `TestMcpServer` now also records `traceparents` and `methods` per request.
+- Context propagation (`spring.reactor.context-propagation=auto`) made no difference for the MCP calls, so it is not set.
+- The worktree sandbox rejects long compound shell commands (heredoc + other commands): use Write/Edit, and run each command on its own.
+- `./mvnw com.spotify.fmt:fmt-maven-plugin:format -pl assistant`, then `./mvnw -pl assistant -am verify`: 333 tests, green.
