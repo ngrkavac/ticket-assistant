@@ -12,7 +12,7 @@ import org.springframework.validation.annotation.Validated;
 public record HelpdeskProperties(
     Rag rag,
     Security security,
-    Kb kb,
+    @Valid Kb kb,
     @Valid RequestLog requestLog,
     @Min(1) @Max(10000) int maxQuestionLength,
     @Min(0) @Max(1000) int maxConcurrentRequests,
@@ -28,10 +28,7 @@ public record HelpdeskProperties(
   public HelpdeskProperties {
     rag = rag == null ? new Rag(3, 0.3) : rag;
     security = security == null ? new Security(null, null, null) : security;
-    kb =
-        kb == null || kb.location() == null || kb.location().isBlank()
-            ? new Kb(Kb.DEFAULT_LOCATION)
-            : kb;
+    kb = kb == null ? new Kb(null, null) : kb;
     requestLog = requestLog == null ? new RequestLog(true, null, 0, 0) : requestLog;
     maxQuestionLength = maxQuestionLength == 0 ? 1000 : maxQuestionLength;
     maxConcurrentRequests = maxConcurrentRequests == 0 ? 8 : maxConcurrentRequests;
@@ -78,11 +75,20 @@ public record HelpdeskProperties(
 
   /**
    * Where knowledge base markdown files are read from: classpath:..., file:... (Ant-style
-   * patterns).
+   * patterns). {@code maxChunksWarn}: {@link KnowledgeBaseIndexer} logs a WARNING when indexing
+   * produces more chunks than this (the in-memory vector store is meant for a small KB; consider
+   * pgvector beyond it); 0 turns the warning off, unset means {@link #DEFAULT_MAX_CHUNKS_WARN}.
    */
-  public record Kb(String location) {
+  public record Kb(String location, @Min(0) @Max(10_000_000) Integer maxChunksWarn) {
 
     static final String DEFAULT_LOCATION = "classpath:kb/*.md";
+
+    static final int DEFAULT_MAX_CHUNKS_WARN = 1000;
+
+    public Kb {
+      location = location == null || location.isBlank() ? DEFAULT_LOCATION : location;
+      maxChunksWarn = maxChunksWarn == null ? DEFAULT_MAX_CHUNKS_WARN : maxChunksWarn;
+    }
   }
 
   /**

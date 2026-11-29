@@ -32,6 +32,12 @@ class OllamaChatPropertiesTests {
   }
 
   @Test
+  void contextWindowIsLeftToTheServerUnlessSet() throws IOException {
+    assertThat(bind(Map.of()).getOptions().getNumCtx()).isNull();
+    assertThat(bind(Map.of("OLLAMA_NUM_CTX", "8192")).getOptions().getNumCtx()).isEqualTo(8192);
+  }
+
+  @Test
   void theCapComesFromTheEnvironment() throws IOException {
     assertThat(bind(Map.of("OLLAMA_NUM_PREDICT", "256")).getOptions().getNumPredict())
         .isEqualTo(256);

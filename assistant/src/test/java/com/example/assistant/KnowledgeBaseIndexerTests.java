@@ -6,6 +6,9 @@ import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -13,6 +16,7 @@ import java.util.List;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.ArgumentCaptor;
+import org.slf4j.LoggerFactory;
 import org.springframework.ai.document.Document;
 import org.springframework.ai.vectorstore.VectorStore;
 import org.springframework.boot.actuate.health.Status;
@@ -23,9 +27,23 @@ class KnowledgeBaseIndexerTests {
   private final VectorStore store = mock(VectorStore.class);
 
   private KnowledgeBaseIndexer indexer(String location) {
+    return indexer(location, null);
+  }
+
+  private KnowledgeBaseIndexer indexer(String location, Integer maxChunksWarn) {
     var props =
         new HelpdeskProperties(
-            null, null, new HelpdeskProperties.Kb(location), null, 0, 0, 0, null, null, null, null);
+            null,
+            null,
+            new HelpdeskProperties.Kb(location, maxChunksWarn),
+            null,
+            0,
+            0,
+            0,
+            null,
+            null,
+            null,
+            null);
     return new KnowledgeBaseIndexer(store, new PathMatchingResourcePatternResolver(), props);
   }
 
@@ -71,6 +89,43 @@ class KnowledgeBaseIndexerTests {
     indexer.index();
     assertThat(health.health().getStatus()).isEqualTo(Status.UP);
     assertThat(health.health().getDetails()).containsEntry("chunks", 1);
+  }
+
+  private List<String> warningsWhileIndexing(Path dir, Integer maxChunksWarn) throws IOException {
+    Files.writeString(dir.resolve("a.md"), "# A\nFirst.");
+    Files.writeString(dir.resolve("b.md"), "# B\nSecond.");
+    Files.writeString(dir.resolve("c.md"), "# C\nThird.");
+    var logger =
+        (ch.qos.logback.classic.Logger) LoggerFactory.getLogger(KnowledgeBaseIndexer.class);
+    var events = new ListAppender<ILoggingEvent>();
+    events.start();
+    logger.addAppender(events);
+    try {
+      indexer("file:" + dir + "/*.md", maxChunksWarn).index();
+    } finally {
+      logger.detachAppender(events);
+    }
+    return events.list.stream()
+        .filter(e -> e.getLevel() == Level.WARN)
+        .map(ILoggingEvent::getFormattedMessage)
+        .toList();
+  }
+
+  @Test
+  void warnsWhenMoreChunksThanConfigured(@TempDir Path dir) throws IOException {
+    assertThat(warningsWhileIndexing(dir, 2))
+        .singleElement()
+        .asString()
+        .contains("3 chunks")
+        .contains("helpdesk.kb.max-chunks-warn=2")
+        .contains("pgvector");
+  }
+
+  @Test
+  void noWarningAtOrBelowTheLimitOrWhenOff(@TempDir Path dir) throws IOException {
+    assertThat(warningsWhileIndexing(dir, 3)).isEmpty();
+    assertThat(warningsWhileIndexing(dir, 0)).isEmpty();
+    assertThat(warningsWhileIndexing(dir, null)).isEmpty();
   }
 
   @Test
