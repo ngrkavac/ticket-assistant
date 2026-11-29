@@ -78,7 +78,7 @@ The Python and Rust servers read `PORT` (default `8081`) and `HOST` (default `0.
 
 ## Web UI (`ui/`)
 
-Minimal React + TypeScript (Vite) page, built from the Figma frame in `FIGMA_IMPLEMENTATION_PLAN.md` and extended in `CUSTOMER_QUESTIONS_UI_PLAN.md`:
+Minimal React + TypeScript (Vite) page, built from the Figma designs:
 
 - **Customer** dropdown, filled from `GET /customers` (the ticket server's customers that the signed-in user's token allows). Every question is asked for this customer.
 - **Questions** checklist, loaded from the request-log database (`GET /questions`). Tick one or more and press **Add**: they are asked one after another, and each answer is shown in the **Answers** list with its state (waiting, asking, answered, failed).
