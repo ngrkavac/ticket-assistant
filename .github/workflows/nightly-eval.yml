@@ -22,9 +22,9 @@ name: Nightly LLM eval
 # The staging ticket database must hold the demo data set the questions use (eval/README.md), and
 # the test client's access tokens must live long enough for a whole run (a run on CPU takes tens of
 # minutes; Keycloak's default is 5 minutes). Test credentials only: they never leave this job.
+# The nightly schedule is disabled until the staging cluster and its secrets exist (no cluster yet).
+# To re-enable, restore:  schedule: [{cron: "17 2 * * *"}]
 on:
-  schedule:
-    - cron: "17 2 * * *"
   workflow_dispatch:
     inputs:
       min_pass_rate:
